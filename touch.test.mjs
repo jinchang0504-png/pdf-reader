@@ -1,6 +1,6 @@
 // Run: node touch.test.mjs
 import assert from 'node:assert/strict';
-import { createTouchFilter, zone, inkBox, bookCrop, pageCrop } from './touch.js';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs } from './touch.js';
 
 const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
 const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
@@ -40,4 +40,10 @@ assert.deepEqual(bookCrop([null, [0, 0, 1, 1]]), [0, 0, 1, 1]);
 const c = bookCrop([[.1, .1, .9, .9]]);
 assert.ok(c[0] < .1 && c[0] > .08);
 assert.equal(pageCrop(c, [.1, .1, .98, .9])[2] > .98, true, 'wide figure kept');
+const ln = (str, y, x = 50, width = 300, size = 10) => ({ str, width, height: size, transform: [size, 0, 0, size, x, y] });
+const text = items => paragraphs(items).map(p => p.text);
+assert.deepEqual(text([ln('첫 문장이', 200), ln('이어진다.', 185, 50, 100), ln('새 문단', 170), ln('12', 20, 200, 10)]), ['첫 문장이 이어진다.', '새 문단']);
+assert.deepEqual(text([ln('붙들어야 할 것 ', 200), ln('이 많아', 185), ln('진다', 170)]), ['붙들어야 할 것 이 많아진다']);
+assert.deepEqual(text([ln('an exam-', 200), ln('ple here', 185)]), ['an example here']);
+assert.deepEqual(paragraphs([]), []);
 console.log('ok');

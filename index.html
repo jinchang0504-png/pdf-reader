@@ -36,6 +36,11 @@ h1 { font-size:28px; margin:0; }
 #reader[data-theme=sepia] { --paper:#f2e6cf; }
 #reader[data-theme=night] { --paper:#1a1a1a; }
 #stage { position:absolute; inset:0; overflow:hidden; touch-action:none; }
+/* Touches must land on #stage itself: a layer removed mid-touch would swallow the end of that touch. */
+.layer { position:absolute; inset:0; overflow:hidden; background:var(--paper); box-shadow:0 0 24px rgba(0,0,0,.3); pointer-events:none; }
+.text { position:absolute; column-fill:auto; line-height:1.75; color:#1c1c1c; overflow-wrap:break-word; word-break:keep-all; }
+.text p { margin:0 0 .8em; line-height:inherit; orphans:2; widows:2; }
+[data-theme=night] .text { color:#cfcfcf; }
 #stage canvas { position:absolute; }
 [data-theme=sepia] #stage canvas { mix-blend-mode:multiply; }
 [data-theme=night] #stage canvas { filter:invert(.9) hue-rotate(180deg); }
@@ -78,8 +83,9 @@ h1 { font-size:28px; margin:0; }
     <div class="bar" id="bottom">
       <div class="line"><input type="range" id="slider" min="1" aria-label="페이지 이동"><span id="pageNo"></span></div>
       <div class="line">
+        <div class="group"><span>글자 크기</span><button id="fontDown" aria-label="글자 작게">가−</button><button id="fontUp" aria-label="글자 크게">가+</button><button id="textBtn">글자만 보기</button></div>
         <div class="group"><button id="zoomBtn">배율 조절</button><button id="spread">가로에서 두 쪽</button></div>
-        <div class="group" id="themes"><span>배경</span><button data-v="white">흰색</button><button data-v="sepia">세피아</button><button data-v="night">어둡게</button></div>
+        <div class="group" id="themes"><span>배경</span><button data-v="white">원본</button><button data-v="sepia">세피아</button><button data-v="night">어둡게</button></div>
       </div>
       <div class="line">
         <div class="group"><button id="penOnly">펜으로만 넘기기</button></div>

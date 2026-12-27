@@ -97,3 +97,46 @@ export function pageCrop(book, box) {
 function pad([l, t, r, b], m = 0.015) {
   return [Math.max(0, l - m), Math.max(0, t - m), Math.min(1, r + m), Math.min(1, b + m)];
 }
+
+// Turns PDF.js text items into paragraphs [{text, scale}] so the text can be laid out again at any size.
+// ponytail: position heuristics; tables and two-column pages may read oddly, and the original view is one tap away.
+export function paragraphs(items) {
+  const lines = [];
+  let cur = null;
+  for (const it of items) {
+    if (it.str === undefined) continue;
+    const x = it.transform[4], y = it.transform[5];
+    const size = Math.hypot(it.transform[2], it.transform[3]) || it.height;
+    if (it.str.trim()) {
+      if (!cur || Math.abs(y - cur.y) > cur.size * 0.6) lines.push(cur = { text: '', x, y, size, right: x });
+      else if (x - cur.right > size * 0.2 && !cur.text.endsWith(' ')) cur.text += ' ';
+      cur.text += it.str;
+      cur.size = Math.max(cur.size, size);
+      cur.right = x + it.width;
+    } else if (cur && it.str) cur.text += ' ';
+  }
+  // A lone number at the very top or bottom is the page number.
+  const ys = lines.map(l => l.y), top = Math.max(...ys), bottom = Math.min(...ys);
+  const body = lines.filter(l => !((l.y === top || l.y === bottom) && /^\W*\d{1,4}\W*$/.test(l.text)));
+  if (!body.length) return [];
+
+  const mid = a => a.sort((p, q) => p - q)[a.length >> 1];
+  const size = mid(body.map(l => l.size));
+  const left = mid(body.map(l => l.x)), right = Math.max(...body.map(l => l.right));
+  const gap = mid(body.slice(1).map((l, i) => body[i].y - l.y).filter(g => g > 0)) || size * 1.5;
+  const keepsSpaces = body.some(l => /\s$/.test(l.text)); // then a line without one was broken mid-word
+
+  const out = [];
+  body.forEach((l, i) => {
+    const prev = body[i - 1], p = out.at(-1);
+    const fresh = !prev || prev.y - l.y > gap * 1.35 || l.y > prev.y || Math.abs(l.size - prev.size) > size * 0.15
+      || l.x - left > size * 0.8 && l.x - prev.x > size * 0.5 || prev.right < left + (right - left) * 0.8;
+    const text = l.text.replace(/\s+/g, ' ');
+    if (fresh) return out.push({ text: text.trimStart(), scale: Math.min(1.6, Math.max(0.8, l.size / size)) });
+    if (/[a-z]-\s*$/.test(p.text) && /^[a-z]/.test(text)) p.text = p.text.replace(/-\s*$/, '') + text;
+    else if (/\s$/.test(p.text)) p.text += text.trimStart();
+    else if (/[\u3040-\u30ff\u4e00-\u9fff、。]$/.test(p.text) && /^[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) p.text += text;
+    else p.text += (keepsSpaces && /[가-힣]$/.test(p.text) && /^[가-힣]/.test(text) ? '' : ' ') + text;
+  });
+  return out.map(p => ({ ...p, text: p.text.trim() })).filter(p => p.text);
+}

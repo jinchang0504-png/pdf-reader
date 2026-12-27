@@ -1,11 +1,11 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
-const prefs = { theme: 'sepia', palm: 'normal', penOnly: false, log: false, hinted: false,
+const prefs = { bg: 'white', font: 22, palm: 'normal', penOnly: false, log: false, hinted: false,
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 const savePrefs = () => localStorage.setItem('pdf-reader-prefs', JSON.stringify(prefs));
 
@@ -123,7 +123,8 @@ $('file').onchange = async () => {
 let book, task, pdf, boxes, cache, seq = 0;
 const stage = $('stage');
 const size = () => ({ W: stage.clientWidth, H: stage.clientHeight });
-const spreadOn = () => { const { W, H } = size(); return W > H && book.spread; };
+const wide = () => { const { W, H } = size(); return W > H && book.spread; };
+const spreadOn = () => wide() && !book.text; // text view flows one PDF page into columns instead
 // In a spread the cover stands alone, then 2-3, 4-5, and so on.
 const shown = p => !spreadOn() || p === 1 ? [p] : [p - p % 2, p - p % 2 + 1].filter(n => n <= book.pages);
 
@@ -154,6 +155,8 @@ function closeBook() {
   seq++;
   task.destroy();
   task = pdf = null;
+  moving = null;
+  views = [];
   stage.replaceChildren();
   $('menu').hidden = $('zoom').hidden = true;
   $('reader').hidden = true;
@@ -176,7 +179,7 @@ async function layout(n) {
   const fit = Math.min(boxW / cw, H / ch);
   return { page, crop, fit, w: cw * fit, h: ch * fit, boxW, H };
 }
-const zoomNow = () => spreadOn() ? 1 : book.z;
+const zoomNow = () => spreadOn() || book.text ? 1 : book.z;
 const OVERLAP = 60; // px repeated between two screens of a zoomed page
 const steps = L => Math.max(1, Math.ceil((L.h * zoomNow() - L.H - 2) / (L.H - OVERLAP)) + 1);
 
@@ -208,27 +211,87 @@ function render(n) {
 function place({ canvas, L }, i, count) {
   const z = zoomNow(), w = L.w * z, h = L.h * z;
   const { W } = size();
-  const left = count === 2 ? i * L.boxW + (L.boxW - w) / 2 : (W - w) / 2 + (spreadOn() ? 0 : book.x * W);
+  const left = count === 2 ? i * L.boxW + (L.boxW - w) / 2 : (W - w) / 2 + (spreadOn() || book.text ? 0 : book.x * W);
   const top = h <= L.H + 2 ? (L.H - h) / 2 : -Math.min(book.step * (L.H - OVERLAP), h - L.H);
   Object.assign(canvas.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
 }
 
-let views = [];
-async function show() {
+// Text view: the page's words laid out again at the chosen size. Pages with hardly any text stay as pictures.
+async function textView(n) {
+  const page = await pdf.getPage(n);
+  const paras = paragraphs((await page.getTextContent()).items);
+  if (paras.reduce((sum, p) => sum + p.text.length, 0) < 20) return null;
+  const el = document.createElement('div');
+  el.className = 'text';
+  const { W, H } = size();
+  const pad = Math.round(Math.min(W, H) * 0.07);
+  Object.assign(el.style, { left: pad + 'px', top: pad + 'px', width: W - 2 * pad + 'px', height: H - 2 * pad + 'px',
+    columnGap: 2 * pad + 'px', columnCount: wide() ? 2 : 1, fontSize: prefs.font + 'px' });
+  el.append(...paras.map(p => {
+    const e = document.createElement('p');
+    e.textContent = p.text;
+    e.style.fontSize = p.scale + 'em';
+    return e;
+  }));
+  return { el, pad };
+}
+
+let views = [], stepCount = 1, moving = null;
+function settle() { // end a running page turn at once
+  if (!moving) return;
+  const { anim, old } = moving;
+  moving = null;
+  anim.cancel();
+  old.remove();
+}
+
+// dir: 1 or -1 animates a page turn, 0 just redraws.
+async function show(dir = 0) {
   const my = ++seq;
   try {
     const pages = shown(book.page);
-    const next = await Promise.all(pages.map(render));
-    if (my !== seq) return;
+    const text = book.text && await textView(book.page);
+    const next = text ? [text] : await Promise.all(pages.map(render));
+    if (my !== seq || !pdf) return;
+    settle();
+    const old = stage.lastElementChild;
+    const samePage = !text && next[0].canvas === views[0]?.canvas && next.length === views.length;
     views = next;
-    views.forEach((v, i) => place(v, i, pages.length));
-    stage.replaceChildren(...views.map(v => v.canvas));
+    if (samePage) {
+      stepCount = steps(next[0].L);
+      book.step = Math.min(book.step, stepCount - 1);
+      for (const v of views) v.canvas.style.transition = dir ? 'top .22s ease-out' : '';
+      views.forEach((v, i) => place(v, i, pages.length));
+    } else {
+      const layer = document.createElement('div');
+      layer.className = 'layer';
+      layer.append(...views.map(v => v.canvas || v.el));
+      if (dir > 0) stage.prepend(layer); else stage.append(layer);
+      if (text) {
+        const { W } = size();
+        stepCount = Math.max(1, Math.ceil((text.el.scrollWidth + 2 * text.pad - 2) / W));
+        book.step = Math.min(book.step, stepCount - 1);
+        text.el.style.transform = `translateX(${-book.step * W}px)`;
+      } else {
+        stepCount = spreadOn() ? 1 : steps(next[0].L);
+        book.step = Math.min(book.step, stepCount - 1);
+        for (const v of views) v.canvas.style.transition = '';
+        views.forEach((v, i) => place(v, i, pages.length));
+      }
+      if (dir && old && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        // The upper sheet moves: off to the left going forward, back in from the left going back.
+        const frames = [{ transform: 'none' }, { transform: 'translateX(-102%)' }];
+        const anim = (dir > 0 ? old : layer).animate(dir > 0 ? frames : frames.reverse(), { duration: 260, easing: 'ease-out', fill: 'both' });
+        const m = moving = { anim, old };
+        anim.onfinish = () => { if (moving === m) settle(); };
+      } else old?.remove();
+    }
     $('slider').value = book.page;
     $('pageNo').textContent = `${pages.join('-')} / ${book.pages}`;
     saveBook(book).catch(e => { console.error(e); toast('읽던 위치를 저장하지 못했어요'); });
     // Draw the neighbours now, so a turn is instant.
     const last = pages.at(-1);
-    for (const n of [last + 1, spreadOn() && last + 2, pages[0] - 1]) if (n && n <= book.pages) render(n).catch(() => {});
+    if (!book.text) for (const n of [last + 1, spreadOn() && last + 2, pages[0] - 1]) if (n && n <= book.pages) render(n).catch(() => {});
   } catch (e) {
     if (my === seq) { console.error(e); toast('이 페이지를 그릴 수 없어요'); }
   }
@@ -240,15 +303,13 @@ async function doTurn(dir) {
   if (!pdf) return;
   const pages = shown(book.page);
   if (dir > 0) {
-    if (!spreadOn() && book.step < steps(await layout(book.page)) - 1) book.step++;
+    if (book.step < stepCount - 1) book.step++;
     else if (pages.at(-1) < book.pages) { book.page = pages.at(-1) + 1; book.step = 0; }
     else return toast('마지막 페이지예요');
   } else if (book.step > 0) book.step--;
-  else if (pages[0] > 1) {
-    book.page = pages[0] - 1;
-    book.step = spreadOn() ? 0 : steps(await layout(book.page)) - 1;
-  } else return;
-  await show();
+  else if (pages[0] > 1) { book.page = pages[0] - 1; book.step = 1e9; } // show() stops at the last screen
+  else return;
+  await show(dir);
 }
 
 // ---------- touch ----------
@@ -284,19 +345,22 @@ addEventListener('keydown', e => {
 
 // ---------- menu ----------
 function applyPrefs() {
-  $('reader').dataset.theme = prefs.theme;
+  $('reader').dataset.theme = prefs.bg;
   filter.opts.penOnly = prefs.penOnly;
   filter.opts.maxSize = FINGER_SIZE[prefs.palm];
   $('penBadge').hidden = !prefs.penOnly;
   $('log').hidden = !prefs.log;
   $('penOnly').setAttribute('aria-pressed', prefs.penOnly);
   $('logBtn').setAttribute('aria-pressed', prefs.log);
-  if (book) $('spread').setAttribute('aria-pressed', book.spread);
-  for (const [group, key] of [['themes', 'theme'], ['palm', 'palm']])
+  if (book) {
+    $('spread').setAttribute('aria-pressed', book.spread);
+    $('textBtn').setAttribute('aria-pressed', !!book.text);
+  }
+  for (const [group, key] of [['themes', 'bg'], ['palm', 'palm']])
     for (const b of $(group).querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.v === prefs[key]);
   savePrefs();
 }
-for (const [group, key] of [['themes', 'theme'], ['palm', 'palm']])
+for (const [group, key] of [['themes', 'bg'], ['palm', 'palm']])
   $(group).onclick = e => { if (e.target.dataset.v) { prefs[key] = e.target.dataset.v; applyPrefs(); } };
 $('penOnly').onclick = () => {
   prefs.penOnly = !prefs.penOnly;
@@ -305,6 +369,21 @@ $('penOnly').onclick = () => {
   toast(prefs.penOnly ? '이제 펜으로만 넘어가요' : '손으로도 넘길 수 있어요');
 };
 $('logBtn').onclick = () => { prefs.log = !prefs.log; applyPrefs(); };
+async function setText(on) {
+  if (on && !await textView(book.page)) return toast('이 쪽에는 읽어올 글자가 없어요. 배율 조절을 써 주세요');
+  book.text = on;
+  book.step = 0;
+  applyPrefs();
+  await show();
+}
+$('textBtn').onclick = () => setText(!book.text);
+const setFont = d => {
+  if (book.text) prefs.font = Math.min(44, Math.max(14, prefs.font + d));
+  savePrefs();
+  return book.text ? show() : setText(true); // the first press opens text view, the rest resize it
+};
+$('fontUp').onclick = () => setFont(2);
+$('fontDown').onclick = () => setFont(-2);
 $('spread').onclick = () => {
   book.spread = !book.spread;
   book.step = 0;
@@ -333,6 +412,7 @@ function setZoom(z, x = book.x) {
 }
 $('zoomBtn').onclick = async () => {
   $('menu').hidden = true;
+  if (book.text) { book.text = false; applyPrefs(); }
   if (spreadOn()) { book.spread = false; applyPrefs(); toast('배율을 바꾸려고 한 쪽 보기로 바꿨어요'); }
   book.step = 0;
   await show();
