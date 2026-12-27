@@ -22,13 +22,19 @@ assert.equal(tap(f, 9300).tap, false, 'hand right after pen');
 assert.equal(tap(f, 10500).tap, true, 'hand later');
 f.handle(ev('down', 11000)); f.handle(ev('move', 11020, { id: 5, kind: 'pen' }));
 assert.equal(f.handle(ev('up', 11060)).tap, false, 'pen arrives during touch');
+const stroke = (t, dx, dy, o = {}) => { f.handle(ev('down', t, o)); f.handle(ev('move', t + 40, { ...o, x: 700 + dx / 2, y: 300 + dy / 2 })); return f.handle(ev('up', t + 150, { ...o, x: 700 + dx, y: 300 + dy })); };
+assert.equal(stroke(13000, 10, 120).swipe, 'down');
+assert.equal(stroke(14000, 10, -120).swipe, 'up');
+assert.equal(stroke(15000, 120, 60).swipe, '', 'sideways');
+assert.equal(stroke(16000, 0, 120, { size: 90 }).swipe, '', 'palm slide');
 f.opts.penOnly = true;
+assert.equal(stroke(18000, 0, 120).swipe, 'down', 'menu still reachable in pen-only');
 assert.equal(tap(f, 20000).tap, false, 'pen-only blocks fingers');
 assert.equal(tap(f, 21000, { kind: 'pen' }).tap, true, 'pen-only allows pen');
 
 assert.equal(zone(790, 300, 800, 1200, 'touch'), 'next');
 assert.equal(zone(10, 300, 800, 1200, 'touch'), 'prev');
-assert.equal(zone(400, 300, 800, 1200, 'touch'), 'menu');
+assert.equal(zone(410, 1150, 800, 1200, 'touch'), 'next');
 assert.equal(zone(790, 1150, 800, 1200, 'touch'), null);
 assert.equal(zone(790, 1150, 800, 1200, 'pen'), 'next');
 

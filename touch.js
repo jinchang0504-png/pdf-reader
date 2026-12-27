@@ -27,7 +27,6 @@ export function createTouchFilter() {
     if (e.type === 'down') {
       const c = { kind: e.kind, x: e.x, y: e.y, t: e.t, size: e.size, why: '' };
       if (e.kind === 'touch') {
-        if (opts.penOnly) reject(c, '펜 전용');
         if (e.t - lastPen < LIMITS.penGuard) reject(c, '펜 사용 중');
         for (const o of live.values()) {
           if (o.kind !== 'touch') continue;
@@ -49,16 +48,20 @@ export function createTouchFilter() {
     const ms = e.t - c.t;
     if (e.type === 'cancel') reject(c, '시스템이 취소');
     if (ms > (c.kind === 'touch' ? LIMITS.longTouch : 700)) reject(c, '오래 닿음');
-    return { tap: !c.why, why: c.why, kind: c.kind, x: c.x, y: c.y, size: c.size, ms };
+    // A quick upright stroke of one fingertip; the caller decides whether it means anything.
+    const dx = e.x - c.x, dy = e.y - c.y;
+    const swipe = c.kind === 'touch' && c.why === '움직임' && c.size <= opts.maxSize && ms < 800
+      && Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx) * 1.5 ? (dy > 0 ? 'down' : 'up') : '';
+    if (opts.penOnly && c.kind === 'touch') reject(c, '펜 전용');
+    return { tap: !c.why, swipe, why: c.why, kind: c.kind, x: c.x, y: c.y, size: c.size, ms };
   }
   return { handle, opts };
 }
 
-// Side strips turn pages, the middle opens the menu. Bottom corners are dead for fingers: palms land there.
+// The left half goes back, the right half goes on. Bottom corners are dead for fingers: palms land there.
 export function zone(x, y, w, h, kind) {
-  const side = x < w * 0.3 ? 'prev' : x > w * 0.7 ? 'next' : 'menu';
-  if (kind === 'touch' && side !== 'menu' && y > h * 0.8) return null;
-  return side;
+  if (kind === 'touch' && y > h * 0.8 && (x < w * 0.3 || x > w * 0.7)) return null;
+  return x < w / 2 ? 'prev' : 'next';
 }
 
 // Bounding box of everything that differs from the paper colour, as fractions [left, top, right, bottom].

@@ -4,7 +4,7 @@
 // Units are centimetres.
 import * as THREE from './vendor/three.min.js';
 
-export const PX = 12;          // CSS pixels per centimetre
+let PX = 12;                   // CSS pixels per centimetre, adjusted so whole shelves fill the screen
 export const ROW = 29;         // height of one shelf
 const PLANK = 2.2, SIDE = 1.8, DEPTH = 25, FRONT = -1.4;
 const FULL = [30, 40], QUICK = [3, 5]; // light directions, lamp and room: at rest and in motion
@@ -375,7 +375,7 @@ export function createShelf(host, { pick, open }) {
     views = [];
     refine = null;
   }
-  async function set(books, covers, selected, minRows) {
+  async function set(books, covers, selected, room) { // room: visible height in pixels
     const my = ++build;
     if (!gl) {
       gl = await setup();
@@ -385,6 +385,8 @@ export function createShelf(host, { pick, open }) {
     if (my !== build) return;
     drop();
     const width = host.clientWidth, dpr = Math.min(2, devicePixelRatio || 1);
+    const minRows = Math.max(1, Math.round(room / (ROW * 12)));
+    PX = room / minRows / ROW;
     W = width / PX;
     w = Math.round(width * dpr);
     h = Math.round(ROW * PX * dpr);
