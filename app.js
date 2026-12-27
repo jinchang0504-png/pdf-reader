@@ -1,11 +1,11 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, nearest, lineBoxes, LIMITS } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
-const prefs = { bg: 'white', font: 22, palm: 'normal', penOnly: false, log: false, hinted: false,
+const prefs = { bg: 'white', font: 22, color: 'yellow', palm: 'normal', penOnly: false, log: false, hinted: false,
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 const savePrefs = () => localStorage.setItem('pdf-reader-prefs', JSON.stringify(prefs));
 
@@ -91,10 +91,10 @@ async function showShelf() {
     el.innerHTML = '<button class="open"><img class="cover" alt=""><span class="name"></span></button><div class="row"><span></span><button>삭제</button></div>';
     el.querySelector('img').src = b.cover;
     el.querySelector('.name').textContent = b.name;
-    el.querySelector('.row span').textContent = `${b.page} / ${b.pages}`;
+    el.querySelector('.row span').textContent = `${b.page} / ${b.pages}` + (b.mark ? ` · 책갈피 ${b.mark.page}쪽` : '');
     el.querySelector('.open').onclick = () => openBook(b.id);
     el.querySelector('.row button').onclick = async () => {
-      if (!confirm(`"${b.name}"을(를) 책장에서 지울까요? 읽던 위치도 사라져요. 원본 파일은 그대로 남아요.`)) return;
+      if (!confirm(`"${b.name}"을(를) 책장에서 지울까요? 읽던 위치, 하이라이트, 메모도 사라져요. 원본 파일은 그대로 남아요.`)) return;
       await db('readwrite', (books, files) => { books.delete(b.id); files.delete(b.id); });
       showShelf();
     };
@@ -120,7 +120,7 @@ $('file').onchange = async () => {
 };
 
 // ---------- reader ----------
-let book, task, pdf, boxes, cache, seq = 0;
+let book, task, pdf, boxes, cache, chars, seq = 0;
 const stage = $('stage');
 const size = () => ({ W: stage.clientWidth, H: stage.clientHeight });
 const wide = () => { const { W, H } = size(); return W > H && book.spread; };
@@ -139,6 +139,8 @@ async function openBook(id) {
   task = next;
   boxes = new Map();
   cache = new Map();
+  chars = new Map();
+  book.notes ||= [];
   book.opened = Date.now();
   $('title').textContent = book.name;
   $('slider').max = book.pages;
@@ -158,7 +160,9 @@ function closeBook() {
   moving = null;
   views = [];
   stage.replaceChildren();
-  $('menu').hidden = $('zoom').hidden = true;
+  $('menu').hidden = $('zoom').hidden = $('popup').hidden = $('placing').hidden = true;
+  $('memo').close();
+  $('notes').close();
   $('reader').hidden = true;
   $('shelf').hidden = false;
   if (document.fullscreenElement) document.exitFullscreen();
@@ -199,7 +203,12 @@ function render(n) {
       canvas.height = Math.round(L.h * z * dpr);
       const viewport = L.page.getViewport({ scale, offsetX: -L.crop[0] * full.width, offsetY: -L.crop[1] * full.height });
       await L.page.render({ canvas, viewport }).promise;
-      return { canvas, L };
+      const sheet = document.createElement('div');
+      sheet.className = 'sheet';
+      const over = document.createElement('div');
+      over.className = 'over';
+      sheet.append(canvas, over);
+      return { n, canvas, sheet, over, L };
     })();
     job.catch(() => cache.delete(key));
     cache.set(key, job);
@@ -208,12 +217,14 @@ function render(n) {
   return cache.get(key);
 }
 
-function place({ canvas, L }, i, count) {
+function place(v, i, count) {
+  const { sheet, L } = v;
   const z = zoomNow(), w = L.w * z, h = L.h * z;
   const { W } = size();
   const left = count === 2 ? i * L.boxW + (L.boxW - w) / 2 : (W - w) / 2 + (spreadOn() || book.text ? 0 : book.x * W);
   const top = h <= L.H + 2 ? (L.H - h) / 2 : -Math.min(book.step * (L.H - OVERLAP), h - L.H);
-  Object.assign(canvas.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
+  v.box = { left, top, w, h };
+  Object.assign(sheet.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
 }
 
 // Text view: the page's words laid out again at the chosen size. Pages with hardly any text stay as pictures.
@@ -233,8 +244,12 @@ async function textView(n) {
     e.style.fontSize = p.scale + 'em';
     return e;
   }));
-  return { el, pad };
+  const over = document.createElement('div');
+  over.className = 'over';
+  return { n, el, over, pad, paras };
 }
+
+const stepAt = (v, { y }) => Math.max(0, Math.floor(((y - v.L.crop[1]) / (v.L.crop[3] - v.L.crop[1]) * v.L.h * zoomNow() - 20) / (v.L.H - OVERLAP)));
 
 let views = [], stepCount = 1, moving = null;
 function settle() { // end a running page turn at once
@@ -246,7 +261,8 @@ function settle() { // end a running page turn at once
 }
 
 // dir: 1 or -1 animates a page turn, 0 just redraws.
-async function show(dir = 0) {
+// seek: {y, i} scrolls to that spot of the page.
+async function show(dir = 0, seek = null) {
   const my = ++seq;
   try {
     const pages = shown(book.page);
@@ -254,30 +270,40 @@ async function show(dir = 0) {
     const next = text ? [text] : await Promise.all(pages.map(render));
     if (my !== seq || !pdf) return;
     settle();
+    $('popup').hidden = true;
     const old = stage.lastElementChild;
     const samePage = !text && next[0].canvas === views[0]?.canvas && next.length === views.length;
     views = next;
     if (samePage) {
-      stepCount = steps(next[0].L);
+      stepCount = spreadOn() ? 1 : steps(next[0].L);
+      if (seek) book.step = stepAt(next[0], seek);
       book.step = Math.min(book.step, stepCount - 1);
-      for (const v of views) v.canvas.style.transition = dir ? 'top .22s ease-out' : '';
+      for (const v of views) v.sheet.style.transition = dir ? 'top .22s ease-out' : '';
       views.forEach((v, i) => place(v, i, pages.length));
+      drawNotes();
     } else {
       const layer = document.createElement('div');
       layer.className = 'layer';
-      layer.append(...views.map(v => v.canvas || v.el));
+      layer.append(...views.flatMap(v => v.sheet || [v.el, v.over]));
       if (dir > 0) stage.prepend(layer); else stage.append(layer);
       if (text) {
         const { W } = size();
         stepCount = Math.max(1, Math.ceil((text.el.scrollWidth + 2 * text.pad - 2) / W));
+        if (seek?.i >= 0) {
+          const g = glyphsOn(text).find(g => g.i >= seek.i);
+          book.step = g ? Math.floor(g.l / W) : 0;
+          text.glyphs = null; // measured before scrolling
+        }
         book.step = Math.min(book.step, stepCount - 1);
         text.el.style.transform = `translateX(${-book.step * W}px)`;
       } else {
         stepCount = spreadOn() ? 1 : steps(next[0].L);
+        if (seek) book.step = stepAt(next[0], seek);
         book.step = Math.min(book.step, stepCount - 1);
-        for (const v of views) v.canvas.style.transition = '';
+        for (const v of views) v.sheet.style.transition = '';
         views.forEach((v, i) => place(v, i, pages.length));
       }
+      drawNotes(); // before the animation starts, while positions are still
       if (dir && old && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         // The upper sheet moves: off to the left going forward, back in from the left going back.
         const frames = [{ transform: 'none' }, { transform: 'translateX(-102%)' }];
@@ -289,6 +315,7 @@ async function show(dir = 0) {
     $('slider').value = book.page;
     $('pageNo').textContent = `${pages.join('-')} / ${book.pages}`;
     saveBook(book).catch(e => { console.error(e); toast('읽던 위치를 저장하지 못했어요'); });
+    for (const v of views) loadChars(v.n).catch(console.error);
     // Draw the neighbours now, so a turn is instant.
     const last = pages.at(-1);
     if (!book.text) for (const n of [last + 1, spreadOn() && last + 2, pages[0] - 1]) if (n && n <= book.pages) render(n).catch(() => {});
@@ -312,24 +339,304 @@ async function doTurn(dir) {
   await show(dir);
 }
 
+// ---------- highlights, memos, bookmark ----------
+// book.notes: [{id, page, rects, start, end, quote, color, memo, kind}]. rects are fractions of the whole page.
+// A note without rects is the memo of the page itself. book.mark: {page, y, i} is the single bookmark.
+const ruler = document.createElement('canvas').getContext('2d');
+ruler.font = '20px sans-serif';
+function loadChars(n) {
+  if (!chars.has(n)) {
+    const job = (async () => {
+      const page = await pdf.getPage(n);
+      const v = page.getViewport({ scale: 1 });
+      const { raw, list } = glyphs((await page.getTextContent()).items, s => ruler.measureText(s).width);
+      job.done = { raw, list: list.map((g, i) => {
+        const [ax, ay] = v.convertToViewportPoint(g.x0, g.y0), [bx, by] = v.convertToViewportPoint(g.x1, g.y1);
+        return { i, pos: g.pos, l: Math.min(ax, bx) / v.width, r: Math.max(ax, bx) / v.width,
+          t: Math.min(ay, by) / v.height, b: Math.max(ay, by) / v.height };
+      }) };
+      return job.done;
+    })();
+    chars.set(n, job);
+    job.catch(() => chars.delete(n));
+  }
+  return chars.get(n);
+}
+
+// Character boxes of a view in screen pixels.
+function glyphsOn(v) {
+  if (v.sheet) {
+    const { crop } = v.L, { left, top, w, h } = v.box;
+    const X = x => left + (x - crop[0]) / (crop[2] - crop[0]) * w, Y = y => top + (y - crop[1]) / (crop[3] - crop[1]) * h;
+    return (chars.get(v.n)?.done?.list || []).map(g => ({ i: g.i, l: X(g.l), r: X(g.r), t: Y(g.t), b: Y(g.b) }));
+  }
+  if (!v.glyphs) {
+    v.glyphs = [];
+    const range = document.createRange();
+    [...v.el.children].forEach((p, k) => v.paras[k].src.forEach((i, at) => {
+      if (i < 0) return;
+      range.setStart(p.firstChild, at);
+      range.setEnd(p.firstChild, at + 1);
+      const q = range.getBoundingClientRect();
+      v.glyphs.push({ i, l: q.left, r: q.right, t: q.top, b: q.bottom });
+    }));
+  }
+  return v.glyphs;
+}
+const viewAt = x => views.length === 2 && x > size().W / 2 ? views[1] : views[0];
+const toPage = (v, x, y) => {
+  const { crop } = v.L, { left, top, w, h } = v.box;
+  const c = f => Math.min(1, Math.max(0, f));
+  return [c(crop[0] + (x - left) / w * (crop[2] - crop[0])), c(crop[1] + (y - top) / h * (crop[3] - crop[1]))];
+};
+
+function boxEl(cls, { l, t, r, b }, unit) {
+  const e = document.createElement('div');
+  e.className = cls;
+  Object.assign(e.style, { left: l + unit, top: t + unit, width: r - l + unit, height: b - t + unit });
+  return e;
+}
+function drawNotes() {
+  for (const v of views) {
+    const notes = book.notes.filter(n => n.page === v.n && n.rects);
+    const mark = book.mark?.page === v.n ? book.mark : null;
+    const els = [];
+    const add = (n, rects, unit) => rects.forEach((q, k) => {
+      const e = boxEl('hl ' + n.color + (n.memo && k === rects.length - 1 ? ' has-memo' : ''), q, unit);
+      e.dataset.id = n.id;
+      els.push(e);
+    });
+    if (v.sheet) {
+      const [cl, ct, cr, cb] = v.L.crop;
+      const X = x => (x - cl) / (cr - cl) * 100, Y = y => (y - ct) / (cb - ct) * 100;
+      for (const n of notes) add(n, n.rects.map(q => ({ l: X(q.l), t: Y(q.t), r: X(q.r), b: Y(q.b) })), '%');
+      if (mark) els.push(boxEl('ribbon', { l: 0, r: 100, t: Y(mark.y), b: Y(mark.y) }, '%'));
+    } else if (notes.length || mark) {
+      const all = glyphsOn(v);
+      for (const n of notes) add(n, lineBoxes(all.filter(g => g.i >= n.start && g.i < n.end)), 'px');
+      const g = mark && all.find(g => g.i >= mark.i);
+      if (g) {
+        const col = v.el.getBoundingClientRect(), width = wide() ? (size().W - 4 * v.pad) / 2 : size().W - 2 * v.pad;
+        const l = Math.floor((g.l - v.pad) / (width + 2 * v.pad) + 0.01) * (width + 2 * v.pad) + v.pad;
+        if (col.width) els.push(boxEl('ribbon', { l: l - 18, r: l + width, t: g.b, b: g.b }, 'px'));
+      }
+    }
+    v.over.replaceChildren(...els);
+  }
+  $('pageMemo').hidden = !views.some(v => pageNote(v.n));
+  $('goMark').disabled = !book.mark;
+}
+const pageNote = n => book.notes.find(x => x.page === n && !x.rects);
+const persist = () => saveBook(book).catch(e => { console.error(e); toast('저장하지 못했어요. 저장 공간을 확인해 주세요'); });
+
+// Pen (or mouse) drags mark text. Fingers never do, because a resting hand drags too.
+let drag = null;
+function dragBoxes() {
+  const { v, x, y, x2, y2 } = drag;
+  const all = glyphsOn(v);
+  const a = nearest(all, x, y), b = nearest(all, x2, y2);
+  if (a && b && a.cost < 160) {
+    const start = Math.min(a.box.i, b.box.i), end = Math.max(a.box.i, b.box.i) + 1;
+    return { start, end, boxes: lineBoxes(all.filter(g => g.i >= start && g.i < end)) };
+  }
+  // No text under the pen (scan or picture): mark a plain band.
+  return v.sheet && { boxes: [{ l: Math.min(x, x2), r: Math.max(x, x2), t: Math.min(y, y2) - 12, b: Math.max(y, y2) + 12 }] };
+}
+function onDrag(e, type) {
+  if (e.pointerType === 'touch') return;
+  if (type === 'down') {
+    drag = e.button === 0 && $('menu').hidden && $('placing').hidden && views.length
+      ? { id: e.pointerId, x: e.clientX, y: e.clientY, v: viewAt(e.clientX), on: false } : null;
+    return;
+  }
+  if (!drag || drag.id !== e.pointerId) return;
+  drag.x2 = e.clientX;
+  drag.y2 = e.clientY;
+  if (!drag.on && Math.hypot(drag.x2 - drag.x, drag.y2 - drag.y) > LIMITS.move) { settle(); drag.on = views.includes(drag.v); }
+  if (drag.on) {
+    const sel = type === 'cancel' ? null : dragBoxes();
+    $('preview').className = prefs.color;
+    $('preview').replaceChildren(...(type === 'move' && sel ? sel.boxes.map(q => boxEl('hl ' + prefs.color, q, 'px')) : []));
+    if (type === 'up' && sel) addHighlight(drag.v, sel).catch(err => { console.error(err); toast('하이라이트를 만들지 못했어요'); });
+  }
+  if (type !== 'move') drag = null;
+}
+async function addHighlight(v, { start = -1, end = -1, boxes: drawn }) {
+  const note = { id: Date.now() + '', page: v.n, start, end, quote: '', color: prefs.color, memo: '', kind: '' };
+  if (start >= 0) {
+    const { raw, list } = await loadChars(v.n);
+    note.rects = lineBoxes(list.slice(start, end));
+    note.quote = raw.slice(list[start].pos, list[end - 1].pos + 1).replace(/\s+/g, ' ');
+  } else note.rects = drawn.map(q => { const [l, t] = toPage(v, q.l, q.t), [r, b] = toPage(v, q.r, q.b); return { l, t, r, b }; });
+  book.notes.push(note);
+  persist();
+  if (!views.includes(v)) return;
+  drawNotes();
+  openPopup(note);
+}
+
+function noteAt(x, y) {
+  const el = [...stage.querySelectorAll('.hl')].find(e => {
+    const q = e.getBoundingClientRect();
+    return x > q.left - 4 && x < q.right + 4 && y > q.top - 4 && y < q.bottom + 4;
+  });
+  return el && book.notes.find(n => n.id === el.dataset.id);
+}
+let picked = null;
+function openPopup(note) {
+  picked = note;
+  $('popup').hidden = false;
+  $('popMemo').textContent = note.memo ? '메모 보기' : '메모 쓰기';
+  for (const b of $('popup').querySelectorAll('[data-c]')) b.setAttribute('aria-pressed', b.dataset.c === note.color);
+  const spots = [...stage.querySelectorAll(`.hl[data-id="${note.id}"]`)].map(e => e.getBoundingClientRect());
+  if (!spots.length) return;
+  const { W, H } = size(), w = $('popup').offsetWidth, h = $('popup').offsetHeight;
+  const first = spots[0], last = spots.at(-1);
+  const top = last.bottom + 12 + h < H ? last.bottom + 12 : Math.max(8, first.top - h - 12);
+  Object.assign($('popup').style, { left: Math.min(W - w - 8, Math.max(8, last.left)) + 'px', top: top + 'px' });
+}
+$('popup').onclick = e => {
+  const c = e.target.dataset.c;
+  if (!c) return;
+  picked.color = prefs.color = c; // the next highlight uses it too
+  savePrefs(); persist(); drawNotes(); openPopup(picked);
+};
+$('popMemo').onclick = () => { $('popup').hidden = true; openMemo(picked); };
+$('popDelete').onclick = () => {
+  if (picked.memo && !confirm('메모도 함께 지울까요?')) return;
+  book.notes = book.notes.filter(n => n !== picked);
+  $('popup').hidden = true;
+  persist(); drawNotes();
+};
+
+// Memo: saved on every keystroke, so closing the app never loses it.
+let writing = null;
+function openMemo(note) {
+  writing = note;
+  $('memoWhere').textContent = `${note.page}쪽`;
+  $('memoQuote').textContent = note.quote;
+  $('memoQuote').hidden = !note.quote;
+  $('memoText').value = note.memo;
+  showKind();
+  $('memo').showModal();
+  $('memoText').focus();
+}
+function showKind() { for (const b of $('kinds').children) b.setAttribute('aria-pressed', b.dataset.k === writing.kind); }
+$('kinds').onclick = e => {
+  const k = e.target.dataset.k;
+  if (!k) return;
+  writing.kind = writing.kind === k ? '' : k;
+  showKind(); persist();
+};
+$('memoText').oninput = () => { writing.memo = $('memoText').value; persist(); };
+$('memoDone').onclick = () => $('memo').close();
+$('memoDelete').onclick = () => {
+  if (writing.memo && !confirm('이 메모를 지울까요?')) return;
+  $('memoText').value = writing.memo = writing.kind = '';
+  $('memo').close();
+};
+$('memo').onclose = () => {
+  if (!writing || !book) return;
+  if (!writing.memo.trim() && !writing.rects) book.notes = book.notes.filter(n => n !== writing);
+  writing = null;
+  persist();
+  if (!pdf) return;
+  drawNotes();
+  if ($('notes').open) listNotes();
+};
+function memoForPage() {
+  $('menu').hidden = true;
+  const n = (views.find(v => pageNote(v.n)) || views[0]).n;
+  let note = pageNote(n);
+  if (!note) book.notes.push(note = { id: Date.now() + '', page: n, quote: '', memo: '', kind: '' });
+  openMemo(note);
+}
+$('memoBtn').onclick = $('pageMemo').onclick = memoForPage;
+
+// Bookmark: one per book, like a real one. Placing it again moves it.
+$('setMark').onclick = () => {
+  $('menu').hidden = true;
+  $('placing').hidden = false;
+  $('dropMark').hidden = !book.mark;
+};
+$('cancelMark').onclick = () => { $('placing').hidden = true; };
+$('dropMark').onclick = () => { $('placing').hidden = true; delete book.mark; persist(); drawNotes(); };
+async function placeMark(x, y) {
+  $('placing').hidden = true;
+  const v = viewAt(x);
+  const { list } = await loadChars(v.n);
+  if (!views.includes(v)) return;
+  const hit = nearest(glyphsOn(v), x, y);
+  if (hit && (hit.cost < 320 || !v.sheet)) {
+    const line = v.sheet ? glyphsOn(v).find(g => Math.abs(g.b - hit.box.b) < (hit.box.b - hit.box.t) / 2) : hit.box;
+    book.mark = { page: v.n, i: line.i, y: list[line.i].b };
+  } else book.mark = { page: v.n, i: 0, y: toPage(v, x, y)[1] };
+  persist(); drawNotes();
+  toast('책갈피를 꽂았어요');
+}
+function jump(page, spot) {
+  $('menu').hidden = true;
+  book.page = page;
+  book.step = 0;
+  return show(0, spot);
+}
+$('goMark').onclick = () => jump(book.mark.page, book.mark);
+
+// Everything written in this book, in page order.
+let only = '';
+const listed = () => book.notes.filter(n => !only || n.kind === only)
+  .sort((a, b) => a.page - b.page || (a.rects?.[0].t ?? -1) - (b.rects?.[0].t ?? -1));
+function listNotes() {
+  for (const b of $('filter').children) b.setAttribute('aria-pressed', b.dataset.k === only);
+  const list = listed();
+  $('noNotes').hidden = list.length > 0;
+  $('copyNotes').disabled = !list.length;
+  $('noteList').replaceChildren(...list.map(n => {
+    const b = document.createElement('button');
+    b.className = 'note';
+    const line = (cls, text) => { if (!text) return; const e = document.createElement('span'); e.className = cls; e.textContent = text; b.append(e); };
+    line('where', `${n.page}쪽${n.kind ? ' · ' + n.kind : ''}`);
+    line('quote ' + (n.color || ''), n.quote || (n.rects ? '(그림 부분)' : ''));
+    line('memo', n.memo);
+    b.onclick = () => { $('notes').close(); jump(n.page, n.rects && { y: n.rects[0].t, i: n.start }); };
+    return b;
+  }));
+}
+$('filter').onclick = e => { if (e.target.dataset.k !== undefined) { only = e.target.dataset.k; listNotes(); } };
+$('notesBtn').onclick = () => { $('menu').hidden = true; only = ''; listNotes(); $('notes').showModal(); };
+$('closeNotes').onclick = () => $('notes').close();
+$('copyNotes').onclick = async () => {
+  const text = `${book.name}\n\n` + listed().map(n => [`[${n.page}쪽${n.kind ? ' ' + n.kind : ''}]`, n.quote && `"${n.quote}"`, n.memo].filter(Boolean).join('\n')).join('\n\n');
+  try { await navigator.clipboard.writeText(text); $('copyNotes').textContent = '복사됨'; }
+  catch { $('copyNotes').textContent = '복사 실패'; }
+  setTimeout(() => { $('copyNotes').textContent = '전체 복사'; }, 1500);
+};
+
 // ---------- touch ----------
 const filter = createTouchFilter();
 const log = [];
 function onPointer(e) {
   if (!pdf || !$('zoom').hidden) return;
   const type = { pointerdown: 'down', pointermove: 'move', pointerup: 'up', pointercancel: 'cancel' }[e.type];
+  onDrag(e, type);
   const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: e.clientX, y: e.clientY,
     size: Math.max(e.width, e.height), t: e.timeStamp });
   if (!r) return;
   const { W, H } = size();
+  const placing = r.tap && !$('placing').hidden;
   const act = r.tap ? zone(r.x, r.y, W, H, r.kind) : null;
   log.unshift(`${r.kind === 'pen' ? '펜' : r.kind === 'touch' ? '손' : '마우스'} 크기 ${Math.round(r.size)} · ${Math.round(r.ms)}ms · ${
-    act ? { prev: '이전', next: '다음', menu: '메뉴' }[act] : '무시: ' + (r.why || '아래 구석')}`);
+    placing ? '책갈피' : act ? { prev: '이전', next: '다음', menu: '메뉴' }[act] : '무시: ' + (r.why || '아래 구석')}`);
   log.length = Math.min(log.length, 8);
   $('log').textContent = log.join('\n');
+  if (placing) return void placeMark(r.x, r.y).catch(console.error);
   if (!act) return;
   if (!$('hint').hidden) { $('hint').hidden = true; prefs.hinted = true; savePrefs(); return; }
   if (!$('menu').hidden) { $('menu').hidden = true; return; }
+  // A pen opens any highlight it taps; a finger only in the middle, so the sides always turn pages.
+  const note = (r.kind !== 'touch' || act === 'menu') && noteAt(r.x, r.y);
+  if (note) return openPopup(note);
+  if (!$('popup').hidden) { $('popup').hidden = true; if (act === 'menu') return; }
   if (act === 'menu') $('menu').hidden = false;
   else turn(act === 'next' ? 1 : -1);
 }
@@ -337,7 +644,7 @@ for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) st
 $('reader').addEventListener('contextmenu', e => e.preventDefault());
 
 addEventListener('keydown', e => {
-  if (!pdf || e.target.id === 'slider') return;
+  if (!pdf || e.target.id === 'slider' || document.querySelector('dialog[open]')) return;
   if (['ArrowRight', 'PageDown'].includes(e.key)) turn(1);
   if (['ArrowLeft', 'PageUp'].includes(e.key)) turn(-1);
   if (e.key === 'Escape') $('menu').hidden = !$('menu').hidden;
@@ -395,7 +702,7 @@ $('spread').onclick = () => {
 $('slider').oninput = () => { $('pageNo').textContent = `${$('slider').value} / ${book.pages}`; };
 $('slider').onchange = () => { book.page = +$('slider').value; book.step = 0; show(); };
 $('full').onclick = () => document.fullscreenElement ? document.exitFullscreen()
-  : $('reader').requestFullscreen().catch(() => toast('이 브라우저는 전체 화면을 지원하지 않아요'));
+  : document.documentElement.requestFullscreen().catch(() => toast('이 브라우저는 전체 화면을 지원하지 않아요'));
 
 // A finger can always leave pen-only mode by holding the badge, in case the pen is missing.
 let hold;
@@ -439,7 +746,8 @@ $('zDone').onclick = () => { fingers.clear(); $('zoom').hidden = true; show(); }
 let resizeTimer;
 addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (pdf) { book.step = 0; cache.clear(); show(); } }, 150);
+  resizeTimer = setTimeout(() => { if (pdf && !$('memo').open) { // the keyboard also resizes the screen
+    book.step = 0; cache.clear(); show(); } }, 150);
 });
 
 showShelf().catch(e => { console.error(e); toast('책장을 열 수 없어요. 시크릿 모드라면 일반 창에서 열어 주세요.'); });

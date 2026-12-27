@@ -1,6 +1,6 @@
 // Run: node touch.test.mjs
 import assert from 'node:assert/strict';
-import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs } from './touch.js';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, nearest, lineBoxes } from './touch.js';
 
 const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
 const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
@@ -46,4 +46,14 @@ assert.deepEqual(text([ln('첫 문장이', 200), ln('이어진다.', 185, 50, 10
 assert.deepEqual(text([ln('붙들어야 할 것 ', 200), ln('이 많아', 185), ln('진다', 170)]), ['붙들어야 할 것 이 많아진다']);
 assert.deepEqual(text([ln('an exam-', 200), ln('ple here', 185)]), ['an example here']);
 assert.deepEqual(paragraphs([]), []);
+// both views must number characters the same way, even around a dropped page number and a removed hyphen
+const its = [ln('7', 300, 200, 10), ln('an exam-', 200), ln('ple 책', 185)];
+const g = glyphs(its, t => t.length);
+const flat = paragraphs(its).flatMap(p => p.src.map((n, k) => [n, p.text[k]])).filter(([n]) => n >= 0);
+for (const [n, c] of flat) assert.equal(g.raw[g.list[n].pos], c);
+assert.equal(flat.length, 10);
+const bx = [{ l: 0, t: 0, r: 10, b: 10 }, { l: 12, t: 0, r: 20, b: 10 }, { l: 0, t: 20, r: 10, b: 30 }];
+assert.equal(nearest(bx, 18, 13).box, bx[1]);
+assert.equal(nearest([], 1, 1), null);
+assert.deepEqual(lineBoxes(bx), [{ l: 0, t: 0, r: 20, b: 10 }, bx[2]]);
 console.log('ok');

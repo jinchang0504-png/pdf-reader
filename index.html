@@ -41,7 +41,38 @@ h1 { font-size:28px; margin:0; }
 .text { position:absolute; column-fill:auto; line-height:1.75; color:#1c1c1c; overflow-wrap:break-word; word-break:keep-all; }
 .text p { margin:0 0 .8em; line-height:inherit; orphans:2; widows:2; }
 [data-theme=night] .text { color:#cfcfcf; }
-#stage canvas { position:absolute; }
+.sheet, .over { position:absolute; }
+.over, #preview { inset:0; pointer-events:none; }
+#preview { position:absolute; }
+#stage canvas { position:absolute; width:100%; height:100%; }
+.hl { position:absolute; border-radius:2px; mix-blend-mode:multiply; }
+.hl.yellow, .dot.yellow { background:#ffe566; } .hl.green, .dot.green { background:#a8e6a1; } .hl.pink, .dot.pink { background:#ffb8cf; }
+[data-theme=night] .hl { mix-blend-mode:screen; opacity:.4; }
+.has-memo::after { content:""; position:absolute; right:-5px; top:-5px; width:11px; height:11px; border-radius:50%; background:#c8372d; }
+.ribbon { position:absolute; border-top:2px solid #c8372d; }
+.ribbon::before { content:""; position:absolute; left:0; top:-2px; width:13px; height:30px; background:#c8372d; clip-path:polygon(0 0,100% 0,100% 100%,50% 76%,0 100%); }
+#popup { position:absolute; display:flex; gap:8px; align-items:center; padding:8px; background:var(--card); border:1px solid var(--line); border-radius:14px; box-shadow:0 6px 24px rgba(0,0,0,.22); white-space:nowrap; }
+.dot { width:44px; min-height:44px; padding:0; border-radius:50%; border:2px solid var(--line); }
+.dot[aria-pressed=true] { border:3px solid var(--ink); }
+#placing { position:absolute; top:0; left:0; right:0; display:flex; gap:10px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+#placing b { flex:1; }
+#corner { position:absolute; top:10px; right:10px; display:flex; gap:8px; }
+#pageMemo { min-height:44px; font-size:14px; border-color:#c8372d; }
+button:disabled { opacity:.45; }
+dialog { width:min(640px,94vw); max-height:88vh; margin:5vh auto auto; padding:20px; border:1px solid var(--line); border-radius:16px; background:var(--card); color:var(--ink); }
+dialog::backdrop { background:rgba(0,0,0,.35); }
+dialog header { display:flex; gap:10px; align-items:center; margin-bottom:14px; }
+dialog header b { flex:1; font-size:18px; }
+#memoQuote { margin:0 0 12px; padding-left:12px; border-left:3px solid var(--accent); color:var(--dim); max-height:6em; overflow:auto; }
+#memoText { width:100%; height:32vh; padding:14px; font:inherit; font-size:18px; line-height:1.6; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:10px; resize:none; }
+#memo .line { margin-top:12px; }
+#kinds { flex:1; }
+#noteList { display:flex; flex-direction:column; gap:10px; margin-top:14px; }
+.note { display:flex; flex-direction:column; align-items:flex-start; gap:6px; padding:14px; text-align:left; }
+.note .where { font-size:14px; color:var(--dim); }
+.note .quote { padding:1px 4px; color:#1b2523; background:#e3e8e6; }
+.note .quote.yellow { background:#ffe566; } .note .quote.green { background:#a8e6a1; } .note .quote.pink { background:#ffb8cf; }
+.note .memo { white-space:pre-wrap; }
 [data-theme=sepia] #stage canvas { mix-blend-mode:multiply; }
 [data-theme=night] #stage canvas { filter:invert(.9) hue-rotate(180deg); }
 
@@ -57,7 +88,7 @@ h1 { font-size:28px; margin:0; }
 
 #zoom { position:absolute; inset:0; touch-action:none; }
 #zoom .line { position:absolute; left:50%; bottom:28px; transform:translateX(-50%); background:var(--card); border:1px solid var(--line); border-radius:14px; padding:10px; flex-wrap:nowrap; white-space:nowrap; }
-#penBadge { position:absolute; top:10px; right:10px; min-height:44px; opacity:.55; font-size:13px; touch-action:none; }
+#penBadge { min-height:44px; opacity:.55; font-size:13px; touch-action:none; }
 #log { position:absolute; left:12px; top:84px; margin:0; padding:10px 14px; background:rgba(0,0,0,.78); color:#fff; border-radius:8px; font:13px/1.6 ui-monospace,monospace; pointer-events:none; white-space:pre; }
 #hint { position:absolute; inset:0; display:grid; grid-template-columns:30% 40% 30%; pointer-events:none; color:#fff; font-size:20px; font-weight:600; text-align:center; }
 #hint div { display:grid; place-items:center; background:rgba(0,0,0,.66); }
@@ -75,13 +106,23 @@ h1 { font-size:28px; margin:0; }
 
 <div id="reader" hidden>
   <div id="stage"></div>
-  <button id="penBadge" hidden>펜 전용 · 길게 눌러 끄기</button>
+  <div id="preview"></div>
+  <div id="corner"><button id="pageMemo" hidden>이 쪽 메모</button><button id="penBadge" hidden>펜 전용 · 길게 눌러 끄기</button></div>
+  <div id="popup" hidden>
+    <button class="dot yellow" data-c="yellow" aria-label="노랑"></button><button class="dot green" data-c="green" aria-label="초록"></button><button class="dot pink" data-c="pink" aria-label="분홍"></button>
+    <button id="popMemo">메모 쓰기</button><button id="popDelete">지우기</button>
+  </div>
+  <div id="placing" hidden><b>어디까지 읽었어요? 그 줄을 탭해 주세요</b><button id="dropMark">책갈피 빼기</button><button id="cancelMark">취소</button></div>
   <pre id="log" hidden></pre>
   <div id="hint" hidden><div>이전</div><div>메뉴</div><div>다음</div></div>
   <div id="menu" hidden>
     <div class="bar" id="top"><button id="back">책장</button><b id="title"></b><button id="full">전체 화면</button></div>
     <div class="bar" id="bottom">
       <div class="line"><input type="range" id="slider" min="1" aria-label="페이지 이동"><span id="pageNo"></span></div>
+      <div class="line">
+        <div class="group"><button id="setMark">책갈피 꽂기</button><button id="goMark">책갈피로 가기</button></div>
+        <div class="group"><button id="memoBtn">이 쪽에 메모</button><button id="notesBtn">내 노트</button></div>
+      </div>
       <div class="line">
         <div class="group"><span>글자 크기</span><button id="fontDown" aria-label="글자 작게">가−</button><button id="fontUp" aria-label="글자 크게">가+</button><button id="textBtn">글자만 보기</button></div>
         <div class="group"><button id="zoomBtn">배율 조절</button><button id="spread">가로에서 두 쪽</button></div>
@@ -98,6 +139,18 @@ h1 { font-size:28px; margin:0; }
     <div class="line"><button id="zOut" aria-label="작게">−</button><button id="zIn" aria-label="크게">+</button><button id="zWidth">폭에 맞춤</button><button id="zFit">한 쪽 전체</button><button class="primary" id="zDone">완료</button></div>
   </div>
 </div>
+<dialog id="memo" aria-label="메모">
+  <header><b id="memoWhere"></b><button id="memoDelete">메모 지우기</button><button class="primary" id="memoDone">완료</button></header>
+  <blockquote id="memoQuote"></blockquote>
+  <textarea id="memoText" aria-label="메모 내용" placeholder="궁금한 점이나 정리할 내용"></textarea>
+  <div class="line"><div class="group" id="kinds"><button data-k="질문">질문</button><button data-k="정리">정리</button></div></div>
+</dialog>
+<dialog id="notes" aria-label="내 노트">
+  <header><b>내 노트</b><button id="copyNotes">전체 복사</button><button id="closeNotes">닫기</button></header>
+  <div class="group" id="filter"><button data-k="">전체</button><button data-k="질문">질문</button><button data-k="정리">정리</button></div>
+  <p id="noNotes">아직 없어요. 펜으로 글자를 그으면 하이라이트가 생겨요.</p>
+  <div id="noteList"></div>
+</dialog>
 <div id="toast" role="status" hidden></div>
 <script type="module" src="app.js"></script>
 </body>

@@ -98,45 +98,101 @@ function pad([l, t, r, b], m = 0.015) {
   return [Math.max(0, l - m), Math.max(0, t - m), Math.min(1, r + m), Math.min(1, b + m)];
 }
 
-// Turns PDF.js text items into paragraphs [{text, scale}] so the text can be laid out again at any size.
+// Every visible (non-space) character of a page has a number: its place in the PDF's own text order.
+// Highlights and the bookmark are stored with these numbers, so they show in both the original and the text view.
+
+// Turns PDF.js text items into paragraphs [{text, scale, src}] so the text can be laid out again at any size.
+// src[k] is the number of character k, or -1 for a space.
 // ponytail: position heuristics; tables and two-column pages may read oddly, and the original view is one tap away.
 export function paragraphs(items) {
   const lines = [];
-  let cur = null;
+  let cur = null, count = 0;
+  const str = chars => chars.map(c => c[0]).join('');
+  const space = [' ', -1];
   for (const it of items) {
     if (it.str === undefined) continue;
     const x = it.transform[4], y = it.transform[5];
     const size = Math.hypot(it.transform[2], it.transform[3]) || it.height;
+    const chars = it.str.split('').map(c => /\s/.test(c) ? space : [c, count++]);
     if (it.str.trim()) {
-      if (!cur || Math.abs(y - cur.y) > cur.size * 0.6) lines.push(cur = { text: '', x, y, size, right: x });
-      else if (x - cur.right > size * 0.2 && !cur.text.endsWith(' ')) cur.text += ' ';
-      cur.text += it.str;
+      if (!cur || Math.abs(y - cur.y) > cur.size * 0.6) lines.push(cur = { chars: [], x, y, size, right: x });
+      else if (x - cur.right > size * 0.2) cur.chars.push(space);
+      cur.chars.push(...chars);
       cur.size = Math.max(cur.size, size);
       cur.right = x + it.width;
-    } else if (cur && it.str) cur.text += ' ';
+    } else if (cur && it.str) cur.chars.push(space);
   }
   // A lone number at the very top or bottom is the page number.
   const ys = lines.map(l => l.y), top = Math.max(...ys), bottom = Math.min(...ys);
-  const body = lines.filter(l => !((l.y === top || l.y === bottom) && /^\W*\d{1,4}\W*$/.test(l.text)));
+  const body = lines.filter(l => !((l.y === top || l.y === bottom) && /^\W*\d{1,4}\W*$/.test(str(l.chars))));
   if (!body.length) return [];
 
   const mid = a => a.sort((p, q) => p - q)[a.length >> 1];
   const size = mid(body.map(l => l.size));
   const left = mid(body.map(l => l.x)), right = Math.max(...body.map(l => l.right));
   const gap = mid(body.slice(1).map((l, i) => body[i].y - l.y).filter(g => g > 0)) || size * 1.5;
-  const keepsSpaces = body.some(l => /\s$/.test(l.text)); // then a line without one was broken mid-word
+  const keepsSpaces = body.some(l => l.chars.at(-1)[1] < 0); // then a line without one was broken mid-word
 
   const out = [];
   body.forEach((l, i) => {
     const prev = body[i - 1], p = out.at(-1);
     const fresh = !prev || prev.y - l.y > gap * 1.35 || l.y > prev.y || Math.abs(l.size - prev.size) > size * 0.15
       || l.x - left > size * 0.8 && l.x - prev.x > size * 0.5 || prev.right < left + (right - left) * 0.8;
-    const text = l.text.replace(/\s+/g, ' ');
-    if (fresh) return out.push({ text: text.trimStart(), scale: Math.min(1.6, Math.max(0.8, l.size / size)) });
-    if (/[a-z]-\s*$/.test(p.text) && /^[a-z]/.test(text)) p.text = p.text.replace(/-\s*$/, '') + text;
-    else if (/\s$/.test(p.text)) p.text += text.trimStart();
-    else if (/[\u3040-\u30ff\u4e00-\u9fff、。]$/.test(p.text) && /^[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) p.text += text;
-    else p.text += (keepsSpaces && /[가-힣]$/.test(p.text) && /^[가-힣]/.test(text) ? '' : ' ') + text;
+    if (fresh) return out.push({ chars: [...l.chars], scale: Math.min(1.6, Math.max(0.8, l.size / size)) });
+    const before = str(p.chars), text = str(l.chars);
+    if (/[a-z]-\s*$/.test(before) && /^[a-z]/.test(text)) p.chars.length = before.lastIndexOf('-');
+    else if (/[\u3040-\u30ff\u4e00-\u9fff、。]$/.test(before) && /^[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) ;
+    else if (!(keepsSpaces && /[가-힣]$/.test(before) && /^[가-힣]/.test(text))) p.chars.push(space);
+    p.chars.push(...l.chars);
   });
-  return out.map(p => ({ ...p, text: p.text.trim() })).filter(p => p.text);
+  return out.map(({ chars, scale }) => {
+    const tidy = chars.filter((c, i) => c[1] >= 0 || i && chars[i - 1][1] >= 0); // single spaces, none in front
+    if (tidy.at(-1)?.[1] < 0) tidy.pop();
+    return { text: str(tidy), src: tidy.map(c => c[1]), scale };
+  }).filter(p => p.text);
+}
+
+// Box of each numbered character in PDF units, plus the raw text for quotes. measure(str) gives a relative width.
+export function glyphs(items, measure) {
+  const list = [];
+  let raw = '';
+  for (const it of items) {
+    if (it.str === undefined) continue;
+    const x = it.transform[4], y = it.transform[5];
+    const size = Math.hypot(it.transform[2], it.transform[3]) || it.height;
+    const per = it.width / (measure(it.str) || 1);
+    let at = 0;
+    for (const c of it.str) {
+      const w = measure(c) * per;
+      for (let k = 0; k < c.length; k++) { // both halves of an emoji share its box
+        if (!/\s/.test(c)) list.push({ pos: raw.length, x0: x + at, x1: x + at + w, y0: y - size * 0.22, y1: y + size * 0.9 });
+        raw += c[k];
+      }
+      at += w;
+    }
+    if (it.hasEOL) raw += ' ';
+  }
+  return { raw, list };
+}
+
+// The character closest to a point. Being on the right line matters more than being near sideways.
+export function nearest(boxes, x, y) {
+  let best = null, cost = Infinity;
+  for (const b of boxes) {
+    const dx = Math.max(b.l - x, 0, x - b.r), dy = Math.max(b.t - y, 0, y - b.b);
+    if (dx + dy * 4 < cost) { cost = dx + dy * 4; best = b; }
+  }
+  return best && { box: best, cost };
+}
+
+// Joins neighbouring character boxes into one box per line.
+export function lineBoxes(boxes) {
+  const out = [];
+  for (const { l, t, r, b } of boxes) {
+    const p = out.at(-1);
+    if (p && Math.abs((t + b) - (p.t + p.b)) < (b - t) && l > p.l - 1) {
+      p.r = Math.max(p.r, r); p.t = Math.min(p.t, t); p.b = Math.max(p.b, b);
+    } else out.push({ l, t, r, b });
+  }
+  return out;
 }
