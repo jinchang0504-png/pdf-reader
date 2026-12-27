@@ -6,6 +6,7 @@ const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
 const prefs = { bg: 'white', font: 22, color: 'yellow', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
+  kinds: ['소설', '경제', '인문', '자기계발'].map((name, i) => ({ id: 'k' + i, name })),
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 const savePrefs = () => localStorage.setItem('pdf-reader-prefs', JSON.stringify(prefs));
 
@@ -94,6 +95,8 @@ function showChoice() {
   if (!b) return;
   $('choiceName').textContent = b.name;
   $('choiceInfo').textContent = `${b.page} / ${b.pages}쪽` + (b.mark ? ` · 책갈피 ${b.mark.page}쪽` : '');
+  const kind = (id, name) => Object.assign(document.createElement('button'), { textContent: name, onclick: () => id ? putIn(b, id) : addKind(b) });
+  $('kindPick').replaceChildren(...prefs.kinds.map(k => { const el = kind(k.id, k.name); el.setAttribute('aria-pressed', k.id === b.kind); return el; }), kind('', '+ 새 종류'));
 }
 function choose(id) {
   prefs.selected = id;
@@ -102,12 +105,16 @@ function choose(id) {
   shelf?.select(id);
 }
 async function showShelf() {
-  onShelf = (await db('readonly', books => books.getAll())).sort((a, b) => a.id < b.id ? -1 : 1); // a book keeps its place
+  onShelf = (await db('readonly', books => books.getAll())) // in the order the user gave them, new books last
+    .sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || (a.id < b.id ? -1 : 1));
+  const known = new Set(prefs.kinds.map(k => k.id)), loose = onShelf.filter(b => !known.has(b.kind));
+  const kinds = prefs.kinds.map(k => ({ ...k, books: onShelf.filter(b => b.kind === k.id) }));
+  if (loose.length) kinds.unshift({ id: '', name: '분류 전', books: loose });
   if (!chosen()) prefs.selected = [...onShelf].sort((a, b) => b.opened - a.opened)[0]?.id || '';
   $('empty').hidden = onShelf.length > 0;
   showChoice();
   try {
-    if (shelf === null) shelf = (await import('./shelf3d.js')).createShelf($('case'), { pick: choose, open: openFrom });
+    if (shelf === null) shelf = (await import('./shelf3d.js')).createShelf($('case'), { pick: choose, open: openFrom, move: moved, label: editKind });
     const covers = new Map(await Promise.all(onShelf.map(async b => {
       const img = new Image();
       img.src = b.cover;
@@ -115,7 +122,9 @@ async function showShelf() {
       return [b.id, img.naturalWidth ? img : null];
     })));
     if (!$('reader').hidden) return;
-    await shelf.set(onShelf, covers, prefs.selected, innerHeight - 154);
+    editor.hidden = true;
+    $('shelf').append(editor); // out of the shelves before they are rebuilt
+    await shelf.set(kinds, covers, prefs.selected, innerHeight - 154);
   } catch (e) { // no 3D on this device: plain covers
     console.error(e);
     shelf = false;
@@ -130,6 +139,84 @@ async function showShelf() {
     }));
   }
 }
+
+// ---------- kinds of books: one shelf each ----------
+async function moved(list) { // every book in its new order, with the kind of its shelf
+  const changed = list.flatMap(([id, kind], order) => {
+    const b = onShelf.find(b => b.id === id);
+    return !b || b.kind === kind && b.order === order ? [] : [Object.assign(b, { kind, order })];
+  });
+  await db('readwrite', books => { for (const b of changed) books.put(b); });
+  await showShelf();
+}
+async function putIn(b, kind) {
+  delete b.order; // last on its new shelf
+  b.kind = kind;
+  await saveBook(b);
+  $('kindPick').hidden = true;
+  await showShelf();
+  document.querySelector(`[data-id="${b.id}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+const editor = $('kindEdit'), nameBox = $('kindName'); // the editor moves into the shelf it belongs to
+let editing;
+function editKind(id) {
+  const i = prefs.kinds.findIndex(k => k.id === id), row = document.querySelector(`.plank[data-kind="${id}"]`);
+  if (!row) return;
+  editing = prefs.kinds[i];
+  nameBox.value = editing.name;
+  $('kindUp').disabled = i === 0;
+  $('kindDown').disabled = i === prefs.kinds.length - 1;
+  row.append(editor);
+  editor.hidden = false;
+  row.scrollIntoView({ block: 'nearest' });
+}
+function keepName() {
+  const name = nameBox.value.trim();
+  if (name) editing.name = name;
+  savePrefs();
+}
+function closeKind() {
+  if (editor.hidden) return;
+  editor.hidden = true;
+  keepName();
+  return showShelf();
+}
+async function addKind(b) {
+  const id = 'k' + Date.now();
+  prefs.kinds.push({ id, name: '새 종류' });
+  savePrefs();
+  await (b ? putIn(b, id) : showShelf());
+  editKind(id);
+  nameBox.focus();
+  nameBox.select();
+}
+async function shiftKind(by) {
+  keepName();
+  const i = prefs.kinds.indexOf(editing), { id } = editing;
+  prefs.kinds.splice(i + by, 0, ...prefs.kinds.splice(i, 1));
+  savePrefs();
+  await showShelf();
+  editKind(id);
+}
+$('addKind').onclick = () => addKind();
+$('kindUp').onclick = () => shiftKind(-1);
+$('kindDown').onclick = () => shiftKind(1);
+$('kindDone').onclick = closeKind;
+nameBox.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) closeKind(); };
+$('kindDelete').onclick = () => {
+  const n = onShelf.filter(b => b.kind === editing.id).length;
+  prefs.kinds = prefs.kinds.filter(k => k !== editing);
+  savePrefs();
+  editor.hidden = true;
+  showShelf();
+  toast(`${editing.name}을(를) 지웠어요` + (n ? `. 책 ${n}권은 분류 전 칸에 있어요` : ''));
+};
+document.addEventListener('pointerdown', e => {
+  if (!editor.hidden && !editor.contains(e.target)) closeKind();
+  if (!$('choice').contains(e.target) && !$('kindPick').contains(e.target)) $('kindPick').hidden = true;
+}, true);
+$('choiceKind').onclick = () => { $('kindPick').hidden = !$('kindPick').hidden; };
+
 $('choiceOpen').onclick = () => openBook(prefs.selected);
 $('choiceDrop').onclick = async () => {
   const b = chosen();
@@ -199,7 +286,7 @@ async function openBook(id) {
   $('slider').max = book.pages;
   prefs.selected = id;
   shelf?.pause();
-  $('shelf').hidden = true;
+  $('shelf').hidden = $('kindPick').hidden = true;
   $('reader').hidden = false;
   $('hint').hidden = prefs.taught;
   if (!history.state?.reading) history.pushState({ reading: true }, ''); // Android's back gesture returns to the shelf
@@ -936,7 +1023,7 @@ $('zDone').onclick = () => { fingers.clear(); $('zoom').hidden = true; show(); }
 let resizeTimer;
 addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (!pdf) return void ($('shelf').hidden || showShelf());
+  resizeTimer = setTimeout(() => { if (!pdf) return void ($('shelf').hidden || !editor.hidden || showShelf());
     if (panel !== 'memo') { // the keyboard also resizes the screen
     book.step = 0; cache.clear(); show(); } }, 150);
 });

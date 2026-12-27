@@ -23,18 +23,21 @@ export function bodyOf(b) {
   };
 }
 
-// Splits books over shelves in the order given. Every shelf keeps room for one book to stand face-out, so choosing a
-// book never moves another to a different shelf.
+// Puts every kind of book on its own shelf, or on several when it does not fit. Every shelf keeps room for one book to
+// stand face-out, so choosing a book never moves another to a different shelf.
 const FACE = 19.5;
-export function arrange(books, widthPx, minRows) {
-  const inner = widthPx / PX - SIDE * 2 - 2 - FACE;
-  const rows = [[]];
-  let x = 0;
-  for (const book of books) {
-    const body = bodyOf(book);
-    if (x + body.thick > inner && x) { rows.push([]); x = 0; }
-    rows.at(-1).push({ book, body, turn: 0, speed: 0, goal: 0 });
-    x += body.thick + 0.06;
+export function arrange(kinds, widthPx, minRows) {
+  const inner = widthPx / PX - SIDE * 2 - 2 - FACE, rows = [];
+  for (const { id, name, books } of kinds) {
+    let row, x;
+    const next = () => { rows.push(row = Object.assign([], { kind: id, name })); x = 0; };
+    next();
+    for (const book of books) {
+      const body = bodyOf(book);
+      if (x + body.thick > inner && x) next();
+      row.push({ book, body, turn: 0, speed: 0, goal: 0, ease: 0, dx: 0, dl: 0 });
+      x += body.thick + 0.06;
+    }
   }
   while (rows.length < minRows) rows.push([]);
   return rows;
@@ -42,6 +45,7 @@ export function arrange(books, widthPx, minRows) {
 
 // Poses every book of a shelf. turn 0 is spine out, 1 is cover out. A turning book swings around its spine and pushes
 // the books on its right aside by exactly the room it needs. The last book leans on its neighbour.
+// After a book moved, ease runs from 1 to 0 and carries the others from their old place (dx, dl) to the new one.
 function pose(row) {
   let x = SIDE + 1;
   row.forEach((s, i) => {
@@ -50,8 +54,8 @@ function pose(row) {
     x += t * 0.9 + (lean && Math.min(prev.body.tall, s.body.tall) * Math.sin(lean));
     const wide = Math.cos(a) * th + Math.sin(a) * s.deep;
     s.at = { x, w: wide, lean };
-    s.mesh?.position.set(x, PLANK + 0.01, -setBack(s) - Math.sin(a) * th - t * 1.2 + 4 * Math.sin(Math.PI * Math.min(1, Math.max(0, t))));
-    s.mesh?.rotation.set(0, -a, lean);
+    s.mesh?.position.set(x + s.ease * s.dx, PLANK + 0.01, -setBack(s) - Math.sin(a) * th - t * 1.2 + 4 * Math.sin(Math.PI * Math.min(1, Math.max(0, t))));
+    s.mesh?.rotation.set(0, -a, lean + s.ease * s.dl);
     x += wide + 0.06 + t * 0.9;
   });
 }
@@ -249,9 +253,10 @@ function lightDirs(KEY, DOME) {
   return out;
 }
 
-// A bookcase inside host. pick(id) is called for a tap on a spine, open(id, rect) for a tap on the book facing out.
-export function createShelf(host, { pick, open }) {
-  let rows = [], views = [], W, w, h, sizes, sum, raf = 0, last = 0, refine = null, running = false, build = 0;
+// A bookcase inside host. pick(id) is called for a tap on a spine, open(id, rect) for a tap on the book facing out,
+// move([[id, kind], ...]) with all books in their new order after a drag, label(kind) for a tap on a nameplate.
+export function createShelf(host, { pick, open, move, label }) {
+  let rows = [], views = [], W, w, h, sizes, sum, raf = 0, last = 0, refine = null, running = false, build = 0, shape = '';
   const cam = new THREE.PerspectiveCamera(), dist = 120, near = 60, eye = ROW * 0.6;
   const light = new THREE.DirectionalLight();
   light.castShadow = true;
@@ -299,6 +304,7 @@ export function createShelf(host, { pick, open }) {
     view.ctx.drawImage(gl.renderer.domElement, 0, h - size.h, size.w, size.h, 0, 0, w, h);
     view.ctx.globalAlpha = 1;
   }
+  const paint = v => { start(sizes.low); quick.forEach((l, i) => sample(v.scene, sizes.low, l, i)); print(v, sizes.low); };
   const full = lightDirs(...FULL), quick = lightDirs(...QUICK);
 
   function frame(now) {
@@ -308,8 +314,10 @@ export function createShelf(host, { pick, open }) {
     last = now;
     let moving = false;
     for (const v of views) {
-      let row = false;
+      let row = v.dirty;
+      v.dirty = false;
       for (const s of v.slots) {
+        if (s.ease) { s.ease = s.ease < 0.01 ? 0 : s.ease * Math.exp(-11 * dt); row = true; }
         if (s.turn === s.goal && !s.speed) continue;
         for (let k = 0; k < 2; k++) { // a spring just short of bouncing; a new choice midway simply changes its goal
           s.speed += (42 * (s.goal - s.turn) - 11.8 * s.speed) * dt / 2;
@@ -323,9 +331,7 @@ export function createShelf(host, { pick, open }) {
       pose(v.slots);
       v.fine = false;
       if (refine?.view === v) refine = null;
-      start(sizes.low);
-      quick.forEach((l, i) => sample(v.scene, sizes.low, l, i));
-      print(v, sizes.low);
+      paint(v);
     }
     if (!moving) {
       refine ||= (view => view && { view, n: 0, fade: 0 })(views.find(v => !v.fine));
@@ -366,6 +372,119 @@ export function createShelf(host, { pick, open }) {
     placeButtons();
     wake();
   }
+  // ---------- moving a book: hold it, then drag ----------
+  let drag = null, dropped = 0;
+  // Where a standing book is seen on its shelf, in pixels. It stands a little behind the front edge.
+  function seen(s) {
+    const k = dist / (dist + setBack(s) + s.turn * 1.2), x = s.at.x + s.ease * s.dx;
+    return { left: (W / 2 + (x - W / 2) * k) * PX, bottom: (ROW - eye - (PLANK - eye) * k) * PX, width: s.at.w * k * PX, height: s.body.tall * k * PX };
+  }
+  // Changes the shelves, then lets every other book glide from where it was.
+  function shuffle(change) {
+    const was = new Map(views.flatMap(v => v.slots).map(s => [s, [s.at.x + s.ease * s.dx, s.at.lean + s.ease * s.dl]]));
+    change();
+    for (const v of views) {
+      pose(v.slots);
+      for (const s of v.slots) {
+        const [x, lean] = was.get(s);
+        s.dx = x - s.at.x;
+        s.dl = lean - s.at.lean;
+        s.ease = s !== drag.slot && Math.abs(s.dx) + Math.abs(s.dl) > 0.001 ? 1 : 0;
+      }
+      pose(v.slots);
+    }
+    wake();
+  }
+  function lift() {
+    const { slot, view } = drag, r = seen(slot), q = w / (W * PX), box = view.el.getBoundingClientRect();
+    const ghost = document.createElement('canvas'), c = ghost.getContext('2d');
+    ghost.width = Math.round(r.width * q);
+    ghost.height = Math.round(r.height * q);
+    c.translate(0, ghost.height);
+    c.rotate(slot.at.lean); // a leaning book is picked up straight
+    c.drawImage(view.ctx.canvas, -r.left * q, -r.bottom * q);
+    ghost.className = 'ghost';
+    Object.assign(ghost.style, { left: box.left + r.left + 'px', top: box.top + r.bottom - r.height + 'px', width: r.width + 'px', height: r.height + 'px' });
+    document.body.append(ghost);
+    Object.assign(drag, { ghost, left: box.left + r.left, top: box.top + r.bottom - r.height, w: r.width, h: r.height });
+    slot.mesh.visible = false;
+    view.dirty = true;
+    document.documentElement.classList.add('dragging');
+    navigator.vibrate?.(15);
+    drag.scroll = setInterval(() => { // near the top or bottom edge the bookcase scrolls along
+      const by = drag.y < 120 ? -9 : drag.y > innerHeight - 130 ? 9 : 0;
+      if (by) { scrollBy(0, by); aim(); }
+    }, 16);
+    aim();
+    wake();
+  }
+  function aim() {
+    const { slot, ghost } = drag, dx = drag.x - drag.x0, dy = drag.y - drag.y0;
+    ghost.style.transform = `translate(${dx}px,${dy}px) scale(1.05)`;
+    const y = drag.top + dy + drag.h / 2, at = (drag.left + dx + drag.w / 2 - host.getBoundingClientRect().left) / PX;
+    const v = views.find(v => { const b = v.el.getBoundingClientRect(); return y >= b.top && y < b.bottom; });
+    if (!v || v.slots.kind === undefined) return;
+    let x = SIDE + 1, i = 0;
+    for (const s of v.slots) if (s !== slot) {
+      const wide = s.goal ? s.deep + 2 : s.body.thick;
+      if (x + wide / 2 < at) i++;
+      x += wide + 0.06;
+    }
+    for (const o of views) o.plate?.classList.toggle('aim', o === v);
+    if (v === drag.view && i === v.slots.indexOf(slot)) return;
+    shuffle(() => {
+      drag.view.slots.splice(drag.view.slots.indexOf(slot), 1);
+      v.slots.splice(i, 0, slot);
+      v.scene.add(slot.mesh);
+      drag.view = v;
+    });
+  }
+  function letGo() { // ends a drag at once
+    if (!drag) return;
+    clearTimeout(drag.timer);
+    clearInterval(drag.scroll);
+    drag.ghost?.remove();
+    for (const o of views) o.plate?.classList.remove('aim');
+    document.documentElement.classList.remove('dragging');
+    drag = null;
+  }
+  async function release() {
+    const d = drag, { slot, view, ghost } = d;
+    if (!ghost) return letGo();
+    clearInterval(d.scroll);
+    d.done = true;
+    dropped = performance.now();
+    const r = seen(slot), box = view.el.getBoundingClientRect();
+    await ghost.animate({ transform: `translate(${box.left + r.left - d.left}px,${box.top + r.bottom - r.height - d.top}px) rotate(${-slot.at.lean}rad)` },
+      { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 200, easing: 'ease-out', fill: 'forwards' }).finished;
+    if (drag !== d) return;
+    slot.mesh.visible = true;
+    for (const s of view.slots) view.el.append(s.button);
+    placeButtons();
+    if (gl) paint(view);
+    view.dirty = true;
+    letGo();
+    wake();
+    move(views.flatMap(v => v.slots.map(s => [s.book.id, v.slots.kind])));
+  }
+  host.addEventListener('pointerdown', e => {
+    if (drag || !e.isPrimary || e.button || !gl) return;
+    const view = views.find(v => v.slots.some(s => s.button === e.target));
+    if (!view) return;
+    drag = { id: e.pointerId, view, slot: view.slots.find(s => s.button === e.target), x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, timer: setTimeout(lift, 350) };
+  });
+  addEventListener('pointermove', e => {
+    if (e.pointerId !== drag?.id || drag.done) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    if (drag.ghost) aim();
+    else if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) > 10) { clearTimeout(drag.timer); drag = null; } // a scroll
+  });
+  for (const t of ['pointerup', 'pointercancel']) addEventListener(t, e => { if (e.pointerId === drag?.id && !drag.done) release(); });
+  host.addEventListener('touchmove', e => { if (drag?.ghost) e.preventDefault(); }, { passive: false }); // no scrolling with a book in hand
+  host.addEventListener('contextmenu', e => { if (e.target.id !== 'kindName') e.preventDefault(); });
+  host.addEventListener('click', e => { if (performance.now() - dropped < 400) { e.stopPropagation(); e.preventDefault(); } }, true);
+
   function drop() {
     for (const v of views) v.scene.traverse(o => {
       if (o.isLight) return;
@@ -375,18 +494,32 @@ export function createShelf(host, { pick, open }) {
     views = [];
     refine = null;
   }
-  async function set(books, covers, selected, room) { // room: visible height in pixels
+  async function set(kinds, covers, selected, room) { // room: visible height in pixels
     const my = ++build;
     if (!gl) {
       gl = await setup();
-      gl.renderer.domElement.addEventListener('webglcontextlost', () => { gl = null; sizes = null; });
+      gl.renderer.domElement.addEventListener('webglcontextlost', () => { gl = null; sizes = null; shape = ''; });
     }
     await document.fonts.load('700 40px Myeongjo', '책').catch(() => {});
     if (my !== build) return;
+    const width = host.clientWidth, dpr = Math.min(2, devicePixelRatio || 1), before = PX;
+    // Shelves get smaller, down to 8 pixels per centimetre, before the bookcase has to scroll.
+    const least = Math.max(1, Math.round(room / (ROW * 12))), most = Math.max(least, Math.floor(room / (ROW * 8)));
+    let next;
+    for (let n = least; n <= most; n++) {
+      PX = room / n / ROW;
+      next = arrange(kinds, width, n);
+      if (next.length <= n) break;
+    }
+    const looks = rows => JSON.stringify([width, dpr, PX, rows.map(r => [r.kind, r.name, r.map(({ book: b }) => [b.id, !!b.mark, b.cover.length])])]);
+    if (shape && before === PX && looks(views.map(v => v.slots)) === looks(next) && shape === width + '/' + dpr) { // nothing to rebuild
+      running = true;
+      return select(selected);
+    }
+    shape = width + '/' + dpr;
+    letGo();
     drop();
-    const width = host.clientWidth, dpr = Math.min(2, devicePixelRatio || 1);
-    const minRows = Math.max(1, Math.round(room / (ROW * 12)));
-    PX = room / minRows / ROW;
+    rows = next;
     W = width / PX;
     w = Math.round(width * dpr);
     h = Math.round(ROW * PX * dpr);
@@ -400,7 +533,6 @@ export function createShelf(host, { pick, open }) {
     cam.position.set(W / 2, eye, dist);
     Object.assign(light.shadow.camera, { left: -W / 2 - 6, right: W / 2 + 6, top: 30, bottom: -30, near: 1, far: 220 });
     light.shadow.camera.updateProjectionMatrix();
-    rows = arrange(books, width, minRows);
     for (const slot of rows.flat()) slot.turn = slot.goal = slot.book.id === selected ? 1 : 0;
     host.replaceChildren(...rows.map((slots, n) => {
       const el = document.createElement('div'), canvas = document.createElement('canvas');
@@ -411,15 +543,28 @@ export function createShelf(host, { pick, open }) {
       el.append(canvas);
       for (const s of slots) {
         const b = s.button = document.createElement('button');
+        b.dataset.id = s.book.id;
         b.onclick = () => s.goal ? open(s.book.id, b.getBoundingClientRect()) : pick(s.book.id);
         el.append(b);
       }
-      views.push({ slots, ctx: canvas.getContext('2d'), scene: buildRow(slots, W, covers, n), fine: false, shown: false });
+      let plate;
+      if (slots.kind !== undefined) { // brass nameplate on the edge of the shelf
+        plate = document.createElement(slots.kind ? 'button' : 'span');
+        plate.className = 'plate';
+        plate.textContent = slots.name;
+        const tall = Math.min(20, PLANK * PX - 2);
+        Object.assign(plate.style, { height: tall + 'px', lineHeight: tall + 'px', bottom: (PLANK * PX - tall) / 2 + 'px' });
+        plate.onclick = () => slots.kind && label(slots.kind);
+        el.dataset.kind = slots.kind;
+        el.append(plate);
+      }
+      views.push({ slots, el, plate, ctx: canvas.getContext('2d'), scene: buildRow(slots, W, covers, n), fine: false, shown: false });
       return el;
     }));
     placeButtons();
+    for (const v of views) { paint(v); v.shown = true; } // a quick picture at once, so a rebuild never flashes
     running = true;
     wake();
   }
-  return { set, select, pause: () => { running = false; }, resume: () => { running = true; wake(); }, get busy() { return !!raf; } };
+  return { set, select, pause: () => { running = false; }, resume: () => { running = true; wake(); }, get busy() { return !!raf || !!drag; } };
 }
