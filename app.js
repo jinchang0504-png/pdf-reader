@@ -5,7 +5,7 @@ const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
-const prefs = { bg: 'white', font: 22, color: 'yellow', palm: 'normal', penOnly: false, log: false, hinted: false,
+const prefs = { bg: 'white', font: 22, color: 'yellow', selected: '', paper: false, palm: 'normal', penOnly: false, log: false, hinted: false,
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 const savePrefs = () => localStorage.setItem('pdf-reader-prefs', JSON.stringify(prefs));
 
@@ -60,6 +60,8 @@ async function measure(pdf, n) {
   return inkBox(c.getContext('2d').getImageData(0, 0, c.width, c.height).data, c.width, c.height);
 }
 
+const coverOf = async pdf => (await drawCanvas(pdf, 1, 640)).toDataURL('image/jpeg', 0.82);
+
 async function addFile(file) {
   const task = await openPdf(file);
   try {
@@ -75,31 +77,81 @@ async function addFile(file) {
       id: Date.now() + '-' + Math.random().toString(36).slice(2),
       name: file.name.replace(/\.pdf$/i, ''), pages: pdf.numPages, page: 1, step: 0,
       crop: bookCrop(boxes), z: 1, x: 0, spread: true, opened: Date.now(),
-      cover: (await drawCanvas(pdf, 1, 360)).toDataURL('image/jpeg', 0.8),
+      cover: await coverOf(pdf), sharp: true,
     };
     await db('readwrite', (books, files) => { files.put(file, book.id); books.put(book); });
+    prefs.selected = book.id; // a new book arrives face-out
+    savePrefs();
   } finally { task.destroy(); }
 }
 
 // ---------- shelf ----------
+let shelf = null, onShelf = [];
+const chosen = () => onShelf.find(b => b.id === prefs.selected);
+function showChoice() {
+  const b = chosen();
+  $('choice').hidden = !b;
+  if (!b) return;
+  $('choiceName').textContent = b.name;
+  $('choiceInfo').textContent = `${b.page} / ${b.pages}쪽` + (b.mark ? ` · 책갈피 ${b.mark.page}쪽` : '');
+}
+function choose(id) {
+  prefs.selected = id;
+  savePrefs();
+  showChoice();
+  shelf?.select(id);
+}
 async function showShelf() {
-  const list = (await db('readonly', books => books.getAll())).sort((a, b) => b.opened - a.opened);
-  $('empty').hidden = list.length > 0;
-  $('books').replaceChildren(...list.map(b => {
-    const el = document.createElement('article');
-    el.className = 'book';
-    el.innerHTML = '<button class="open"><img class="cover" alt=""><span class="name"></span></button><div class="row"><span></span><button>삭제</button></div>';
-    el.querySelector('img').src = b.cover;
-    el.querySelector('.name').textContent = b.name;
-    el.querySelector('.row span').textContent = `${b.page} / ${b.pages}` + (b.mark ? ` · 책갈피 ${b.mark.page}쪽` : '');
-    el.querySelector('.open').onclick = () => openBook(b.id);
-    el.querySelector('.row button').onclick = async () => {
-      if (!confirm(`"${b.name}"을(를) 책장에서 지울까요? 읽던 위치, 하이라이트, 메모도 사라져요. 원본 파일은 그대로 남아요.`)) return;
-      await db('readwrite', (books, files) => { books.delete(b.id); files.delete(b.id); });
-      showShelf();
-    };
-    return el;
-  }));
+  onShelf = (await db('readonly', books => books.getAll())).sort((a, b) => a.id < b.id ? -1 : 1); // a book keeps its place
+  if (!chosen()) prefs.selected = [...onShelf].sort((a, b) => b.opened - a.opened)[0]?.id || '';
+  $('empty').hidden = onShelf.length > 0;
+  showChoice();
+  try {
+    if (shelf === null) shelf = (await import('./shelf3d.js')).createShelf($('case'), { pick: choose, open: openFrom });
+    const covers = new Map(await Promise.all(onShelf.map(async b => {
+      const img = new Image();
+      img.src = b.cover;
+      await img.decode().catch(() => {});
+      return [b.id, img.naturalWidth ? img : null];
+    })));
+    if (!$('reader').hidden) return;
+    await shelf.set(onShelf, covers, prefs.selected, Math.max(2, Math.ceil((innerHeight - 70) / 348)));
+  } catch (e) { // no 3D on this device: plain covers
+    console.error(e);
+    shelf = false;
+    $('case').className = 'plain';
+    $('case').replaceChildren(...onShelf.map(b => {
+      const el = document.createElement('button'), img = new Image();
+      img.src = b.cover;
+      img.alt = '';
+      el.append(img, b.name);
+      el.onclick = () => { choose(b.id); openBook(b.id); };
+      return el;
+    }));
+  }
+}
+$('choiceOpen').onclick = () => openBook(prefs.selected);
+$('choiceDrop').onclick = async () => {
+  const b = chosen();
+  if (!confirm(`"${b.name}"을(를) 책장에서 뺄까요? 읽던 위치, 하이라이트, 메모도 사라져요. 원본 파일은 그대로 남아요.`)) return;
+  await db('readwrite', (books, files) => { books.delete(b.id); files.delete(b.id); });
+  prefs.selected = '';
+  showShelf();
+};
+
+// The chosen book comes up to the reader, then its cover swings open.
+async function openFrom(id, rect) {
+  const fly = $('fly'), b = chosen();
+  if (!fly.hidden) return;
+  fly.style.backgroundImage = `url(${b.cover})`;
+  fly.hidden = false;
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const grow = fly.animate([{ transform: `translate(${rect.left}px,${rect.top}px) scale(${rect.width / innerWidth},${rect.height / innerHeight})` }, { transform: 'none' }],
+    { duration: still ? 1 : 420, easing: 'cubic-bezier(.45,.05,.2,1)', fill: 'both' });
+  await Promise.all([grow.finished, openBook(id)]);
+  if (pdf) await fly.animate([{ transform: 'perspective(2200px) rotateY(0)' }, { transform: 'perspective(2200px) rotateY(-100deg)' }],
+    { duration: still ? 1 : 520, easing: 'ease-in-out' }).finished;
+  fly.hidden = true;
 }
 
 $('add').onclick = () => $('file').click();
@@ -122,6 +174,7 @@ $('file').onchange = async () => {
 // ---------- reader ----------
 let book, task, pdf, boxes, cache, chars, seq = 0;
 const stage = $('stage');
+const PAD = 20; // white space beside the text when the page looks like paper in a book
 const size = () => ({ W: stage.clientWidth, H: stage.clientHeight });
 const wide = () => { const { W, H } = size(); return W > H && book.spread; };
 const spreadOn = () => wide() && !book.text; // text view flows one PDF page into columns instead
@@ -129,9 +182,10 @@ const spreadOn = () => wide() && !book.text; // text view flows one PDF page int
 const shown = p => !spreadOn() || p === 1 ? [p] : [p - p % 2, p - p % 2 + 1].filter(n => n <= book.pages);
 
 async function openBook(id) {
-  let next;
+  let next, b;
   try {
-    const [b, blob] = await Promise.all([db('readonly', s => s.get(id)), db('readonly', (_, f) => f.get(id))]);
+    let blob;
+    [b, blob] = await Promise.all([db('readonly', s => s.get(id)), db('readonly', (_, f) => f.get(id))]);
     next = await openPdf(blob);
     pdf = await next.promise;
     book = b;
@@ -144,12 +198,15 @@ async function openBook(id) {
   book.opened = Date.now();
   $('title').textContent = book.name;
   $('slider').max = book.pages;
+  prefs.selected = id;
+  shelf?.pause();
   $('shelf').hidden = true;
   $('reader').hidden = false;
   $('hint').hidden = prefs.hinted;
   history.pushState({ reading: true }, ''); // Android's back gesture returns to the shelf
   applyPrefs();
   await show();
+  if (!b.sharp) coverOf(pdf).then(c => { b.cover = c; b.sharp = true; return saveBook(b); }).catch(() => {}); // books added before the 3D shelf
 }
 
 function closeBook() {
@@ -160,6 +217,7 @@ function closeBook() {
   moving = null;
   views = [];
   stage.replaceChildren();
+  $('leaf').replaceChildren();
   $('menu').hidden = $('zoom').hidden = $('popup').hidden = $('placing').hidden = true;
   $('memo').close();
   $('notes').close();
@@ -180,7 +238,8 @@ async function layout(n) {
   const boxW = spreadOn() ? W / 2 : W;
   const v = page.getViewport({ scale: 1 });
   const cw = v.width * (crop[2] - crop[0]), ch = v.height * (crop[3] - crop[1]);
-  const fit = Math.min(boxW / cw, H / ch);
+  const pad = prefs.paper ? PAD : 0;
+  const fit = Math.min((boxW - 2 * pad) / cw, (H - pad) / ch);
   return { page, crop, fit, w: cw * fit, h: ch * fit, boxW, H };
 }
 const zoomNow = () => spreadOn() || book.text ? 1 : book.z;
@@ -189,7 +248,7 @@ const steps = L => Math.max(1, Math.ceil((L.h * zoomNow() - L.H - 2) / (L.H - OV
 
 function render(n) {
   const { W, H } = size();
-  const key = [n, W, H, zoomNow(), spreadOn()].join();
+  const key = [n, W, H, zoomNow(), spreadOn(), prefs.paper].join();
   if (!cache.has(key)) {
     const job = (async () => {
       const L = await layout(n);
@@ -221,6 +280,7 @@ function place(v, i, count) {
   const { sheet, L } = v;
   const z = zoomNow(), w = L.w * z, h = L.h * z;
   const { W } = size();
+  if (spreadOn() && prefs.paper) { i = v.n % 2; count = 2; } // odd pages lie on the right, also when alone
   const left = count === 2 ? i * L.boxW + (L.boxW - w) / 2 : (W - w) / 2 + (spreadOn() || book.text ? 0 : book.x * W);
   const top = h <= L.H + 2 ? (L.H - h) / 2 : -Math.min(book.step * (L.H - OVERLAP), h - L.H);
   v.box = { left, top, w, h };
@@ -251,12 +311,101 @@ async function textView(n) {
 
 const stepAt = (v, { y }) => Math.max(0, Math.floor(((y - v.L.crop[1]) / (v.L.crop[3] - v.L.crop[1]) * v.L.h * zoomNow() - 20) / (v.L.H - OVERLAP)));
 
+// The desk, the book boards and the pages already read (left) and still to come (right).
+function drawBody() {
+  $('reader').dataset.look = prefs.paper ? spreadOn() || book.text && wide() ? 'spread' : 'single' : '';
+  if (!prefs.paper) return;
+  const done = book.page / book.pages, most = Math.min(13, 4 + book.pages / 40);
+  $('body').style.setProperty('--l', 2 + done * most + 'px');
+  $('body').style.setProperty('--r', 2 + (1 - done) * most + 'px');
+}
+
+// A sheet of paper turning: strips hinged one after another, so the page bends. a is the earlier page, b the later.
+function turnLeaf(a, b, dir, done) {
+  const { W, H } = size(), two = $('reader').dataset.look === 'spread';
+  const hinge = two ? Math.round(W / 2) : 0, N = 12, wide = W - hinge, leaf = $('leaf');
+  const dpr = Math.min(1.5, devicePixelRatio || 1);
+  const face = (layer, x0, w, cls) => { // the part of a page that falls on one strip
+    const f = document.createElement('div');
+    f.className = 'face ' + cls;
+    f.style.width = w + 1 + 'px';
+    for (const el of layer?.children || []) {
+      const box = document.createElement('div');
+      box.className = 'slice';
+      if (el.className === 'sheet') {
+        const [l, t, sw, sh] = ['left', 'top', 'width', 'height'].map(k => parseFloat(el.style[k]));
+        const from = Math.max(l, x0), to = Math.min(l + sw, x0 + w + 1), top = Math.max(t, 0), bottom = Math.min(t + sh, H);
+        if (to <= from || bottom <= top) continue;
+        const src = el.firstChild, k = src.width / sw, c = document.createElement('canvas');
+        c.width = Math.ceil((to - from) * dpr);
+        c.height = Math.ceil((bottom - top) * dpr);
+        c.getContext('2d').drawImage(src, (from - l) * k, (top - t) * k, (to - from) * k, (bottom - top) * k, 0, 0, c.width, c.height);
+        Object.assign(c.style, { left: from - x0 + 'px', top: top + 'px', width: to - from + 'px', height: bottom - top + 'px' });
+        const over = el.lastChild.cloneNode(true);
+        Object.assign(over.style, { inset: 'auto', left: l - x0 + 'px', top: t + 'px', width: sw + 'px', height: sh + 'px' });
+        f.append(c, over);
+      } else {
+        Object.assign(box.style, { left: -x0 + 'px', width: W + 'px', height: H + 'px' });
+        box.append(el.cloneNode(true));
+        f.append(box);
+      }
+    }
+    const shade = document.createElement('i');
+    f.append(shade);
+    return [f, shade];
+  };
+  const cast = document.createElement('div');
+  cast.className = 'cast';
+  cast.style.left = hinge + 'px';
+  leaf.replaceChildren(cast);
+  const segs = [];
+  let parent = leaf;
+  for (let i = 0; i < N; i++) {
+    const x0 = Math.round(wide * i / N), w = Math.round(wide * (i + 1) / N) - x0;
+    const seg = document.createElement('div');
+    seg.className = 'seg';
+    seg.style.left = (i ? segs[i - 1].w : hinge) + 'px';
+    const [front, fs] = face(a, hinge + x0, w, 'front');
+    const [back, bs] = face(two ? b : null, hinge - x0 - w - 1, w, 'back');
+    seg.append(front, back);
+    parent.append(seg);
+    segs.push({ seg, fs, bs, w });
+    parent = seg;
+  }
+  a.style.zIndex = 1; // a covers b on the left half only (nothing at all when one page fills the book)
+  a.style.clipPath = two ? 'inset(0 50% 0 0)' : 'inset(0 100% 0 0)';
+  const began = performance.now(), time = 640;
+  let raf;
+  const draw = now => {
+    const p = Math.min(1, (now - began) / time), e = p < 0.5 ? 2 * p * p : 1 - 2 * (1 - p) ** 2;
+    const t = dir > 0 ? e : 1 - e;
+    // The free edge leads while the page is lifted and lags while it falls.
+    const base = -180 * t ** 1.15, bend = -125 * Math.sin(Math.PI * t) * Math.cos(Math.PI * t * 0.92) / N;
+    let sum = 0, before = 0;
+    const ink = v => `rgba(36,22,10,${v.toFixed(3)})`;
+    segs.forEach(({ seg, fs, bs }, i) => {
+      const turn = i ? bend : base;
+      sum += turn;
+      seg.style.transform = `rotateY(${turn}deg)`;
+      const tilt = Math.sin(Math.min(180, Math.max(0, -sum)) * Math.PI / 180);
+      if (!i) before = tilt;
+      fs.style.background = `linear-gradient(90deg,${ink(before * 0.3)},${ink(tilt * 0.3)})`; // blends into the next strip
+      bs.style.background = `linear-gradient(270deg,${ink(before * 0.24)},${ink(tilt * 0.24)})`;
+      before = tilt;
+    });
+    cast.style.opacity = Math.sin(Math.PI * Math.min(1, t * 1.1));
+    if (p < 1) raf = requestAnimationFrame(draw); else done();
+  };
+  draw(began);
+  return () => { cancelAnimationFrame(raf); leaf.replaceChildren(); a.style.zIndex = a.style.clipPath = ''; };
+}
+
 let views = [], stepCount = 1, moving = null;
 function settle() { // end a running page turn at once
   if (!moving) return;
-  const { anim, old } = moving;
+  const { stop, old } = moving;
   moving = null;
-  anim.cancel();
+  stop();
   old.remove();
 }
 
@@ -305,13 +454,19 @@ async function show(dir = 0, seek = null) {
       }
       drawNotes(); // before the animation starts, while positions are still
       if (dir && old && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        if (prefs.paper) {
+          const m = moving = { old };
+          m.stop = turnLeaf(dir > 0 ? old : layer, dir > 0 ? layer : old, dir, () => { if (moving === m) settle(); });
+        } else {
         // The upper sheet moves: off to the left going forward, back in from the left going back.
         const frames = [{ transform: 'none' }, { transform: 'translateX(-102%)' }];
         const anim = (dir > 0 ? old : layer).animate(dir > 0 ? frames : frames.reverse(), { duration: 260, easing: 'ease-out', fill: 'both' });
-        const m = moving = { anim, old };
+        const m = moving = { stop: () => anim.cancel(), old };
         anim.onfinish = () => { if (moving === m) settle(); };
+        }
       } else old?.remove();
     }
+    drawBody();
     $('slider').value = book.page;
     $('pageNo').textContent = `${pages.join('-')} / ${book.pages}`;
     saveBook(book).catch(e => { console.error(e); toast('읽던 위치를 저장하지 못했어요'); });
@@ -372,13 +527,14 @@ function glyphsOn(v) {
   }
   if (!v.glyphs) {
     v.glyphs = [];
+    const o = stage.getBoundingClientRect();
     const range = document.createRange();
     [...v.el.children].forEach((p, k) => v.paras[k].src.forEach((i, at) => {
       if (i < 0) return;
       range.setStart(p.firstChild, at);
       range.setEnd(p.firstChild, at + 1);
       const q = range.getBoundingClientRect();
-      v.glyphs.push({ i, l: q.left, r: q.right, t: q.top, b: q.bottom });
+      v.glyphs.push({ i, l: q.left - o.left, r: q.right - o.left, t: q.top - o.top, b: q.bottom - o.top });
     }));
   }
   return v.glyphs;
@@ -442,16 +598,16 @@ function dragBoxes() {
   // No text under the pen (scan or picture): mark a plain band.
   return v.sheet && { boxes: [{ l: Math.min(x, x2), r: Math.max(x, x2), t: Math.min(y, y2) - 12, b: Math.max(y, y2) + 12 }] };
 }
-function onDrag(e, type) {
+function onDrag(e, type, X, Y) {
   if (e.pointerType === 'touch') return;
   if (type === 'down') {
     drag = e.button === 0 && $('menu').hidden && $('placing').hidden && views.length
-      ? { id: e.pointerId, x: e.clientX, y: e.clientY, v: viewAt(e.clientX), on: false } : null;
+      ? { id: e.pointerId, x: X, y: Y, v: viewAt(X), on: false } : null;
     return;
   }
   if (!drag || drag.id !== e.pointerId) return;
-  drag.x2 = e.clientX;
-  drag.y2 = e.clientY;
+  drag.x2 = X;
+  drag.y2 = Y;
   if (!drag.on && Math.hypot(drag.x2 - drag.x, drag.y2 - drag.y) > LIMITS.move) { settle(); drag.on = views.includes(drag.v); }
   if (drag.on) {
     const sel = type === 'cancel' ? null : dragBoxes();
@@ -476,6 +632,9 @@ async function addHighlight(v, { start = -1, end = -1, boxes: drawn }) {
 }
 
 function noteAt(x, y) {
+  const o = stage.getBoundingClientRect();
+  x += o.left;
+  y += o.top;
   const el = [...stage.querySelectorAll('.hl')].find(e => {
     const q = e.getBoundingClientRect();
     return x > q.left - 4 && x < q.right + 4 && y > q.top - 4 && y < q.bottom + 4;
@@ -618,8 +777,9 @@ const log = [];
 function onPointer(e) {
   if (!pdf || !$('zoom').hidden) return;
   const type = { pointerdown: 'down', pointermove: 'move', pointerup: 'up', pointercancel: 'cancel' }[e.type];
-  onDrag(e, type);
-  const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: e.clientX, y: e.clientY,
+  const o = stage.getBoundingClientRect(), X = e.clientX - o.left, Y = e.clientY - o.top;
+  onDrag(e, type, X, Y);
+  const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: X, y: Y,
     size: Math.max(e.width, e.height), t: e.timeStamp });
   if (!r) return;
   const { W, H } = size();
@@ -658,6 +818,8 @@ function applyPrefs() {
   $('penBadge').hidden = !prefs.penOnly;
   $('log').hidden = !prefs.log;
   $('penOnly').setAttribute('aria-pressed', prefs.penOnly);
+  $('paperBtn').setAttribute('aria-pressed', prefs.paper);
+  if (book) drawBody();
   $('logBtn').setAttribute('aria-pressed', prefs.log);
   if (book) {
     $('spread').setAttribute('aria-pressed', book.spread);
@@ -675,6 +837,7 @@ $('penOnly').onclick = () => {
   $('menu').hidden = true; // a finger could not close it once pen-only is on
   toast(prefs.penOnly ? '이제 펜으로만 넘어가요' : '손으로도 넘길 수 있어요');
 };
+$('paperBtn').onclick = () => { prefs.paper = !prefs.paper; book.step = 0; applyPrefs(); show(); };
 $('logBtn').onclick = () => { prefs.log = !prefs.log; applyPrefs(); };
 async function setText(on) {
   if (on && !await textView(book.page)) return toast('이 쪽에는 읽어올 글자가 없어요. 배율 조절을 써 주세요');
@@ -746,7 +909,8 @@ $('zDone').onclick = () => { fingers.clear(); $('zoom').hidden = true; show(); }
 let resizeTimer;
 addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (pdf && !$('memo').open) { // the keyboard also resizes the screen
+  resizeTimer = setTimeout(() => { if (!pdf) return void ($('shelf').hidden || showShelf());
+    if (!$('memo').open) { // the keyboard also resizes the screen
     book.step = 0; cache.clear(); show(); } }, 150);
 });
 
