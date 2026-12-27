@@ -1,0 +1,43 @@
+// Run: node touch.test.mjs
+import assert from 'node:assert/strict';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop } from './touch.js';
+
+const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
+const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
+
+let f = createTouchFilter();
+assert.equal(tap(f, 0).tap, true, 'finger tap');
+assert.equal(tap(f, 1000, { size: 90 }).tap, false, 'wide contact');
+assert.equal(tap(f, 2000, {}, 900).tap, false, 'resting contact');
+f.handle(ev('down', 4000)); assert.equal(f.handle(ev('up', 4080, { x: 760 })).tap, false, 'drag');
+f.handle(ev('down', 5000)); f.handle(ev('down', 5050, { id: 2, x: 100 }));
+assert.equal(f.handle(ev('up', 5100)).tap, false, 'two at once');
+assert.equal(f.handle(ev('up', 5100, { id: 2, x: 100 })).tap, false, 'two at once, second');
+// thumb holding the tablet on the left must not block a tap on the right
+f.handle(ev('down', 6000, { id: 9, x: 10 })); assert.equal(tap(f, 7000).tap, true, 'resting thumb');
+f.handle(ev('cancel', 7500, { id: 9, x: 10 }));
+// pen hover silences hands, then releases them
+f.handle(ev('move', 9000, { id: 5, kind: 'pen' }));
+assert.equal(tap(f, 9300).tap, false, 'hand right after pen');
+assert.equal(tap(f, 10500).tap, true, 'hand later');
+f.handle(ev('down', 11000)); f.handle(ev('move', 11020, { id: 5, kind: 'pen' }));
+assert.equal(f.handle(ev('up', 11060)).tap, false, 'pen arrives during touch');
+f.opts.penOnly = true;
+assert.equal(tap(f, 20000).tap, false, 'pen-only blocks fingers');
+assert.equal(tap(f, 21000, { kind: 'pen' }).tap, true, 'pen-only allows pen');
+
+assert.equal(zone(790, 300, 800, 1200, 'touch'), 'next');
+assert.equal(zone(10, 300, 800, 1200, 'touch'), 'prev');
+assert.equal(zone(400, 300, 800, 1200, 'touch'), 'menu');
+assert.equal(zone(790, 1150, 800, 1200, 'touch'), null);
+assert.equal(zone(790, 1150, 800, 1200, 'pen'), 'next');
+
+const w = 100, h = 100, px = new Uint8ClampedArray(w * h * 4).fill(255);
+assert.equal(inkBox(px, w, h), null, 'blank page');
+for (let y = 20; y < 80; y++) for (let x = 10; x < 90; x++) px.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
+assert.deepEqual(inkBox(px, w, h), [0.1, 0.2, 0.9, 0.8]);
+assert.deepEqual(bookCrop([null, [0, 0, 1, 1]]), [0, 0, 1, 1]);
+const c = bookCrop([[.1, .1, .9, .9]]);
+assert.ok(c[0] < .1 && c[0] > .08);
+assert.equal(pageCrop(c, [.1, .1, .98, .9])[2] > .98, true, 'wide figure kept');
+console.log('ok');
