@@ -196,6 +196,24 @@ export function findIn(raw, word) {
   return out;
 }
 
+// Handwriting: a stroke is a flat list [x, y, x, y, ...]. Drawn as curves through the midpoints, so it looks smooth.
+export function strokePath(p) {
+  let d = `M${p[0]} ${p[1]}`;
+  if (p.length === 2) return d + 'h.01'; // a dot: the round line end draws it
+  for (let k = 2; k < p.length - 2; k += 2) d += `Q${p[k]} ${p[k + 1]} ${(p[k] + p[k + 2]) / 2} ${(p[k + 1] + p[k + 3]) / 2}`;
+  return d + `L${p.at(-2)} ${p.at(-1)}`;
+}
+// Does the eraser at x, y with radius r touch the stroke?
+export function rubs(p, x, y, r) {
+  if (p.length === 2) return Math.hypot(p[0] - x, p[1] - y) < r;
+  for (let k = 0; k < p.length - 2; k += 2) {
+    const dx = p[k + 2] - p[k], dy = p[k + 3] - p[k + 1];
+    const t = Math.min(1, Math.max(0, ((x - p[k]) * dx + (y - p[k + 1]) * dy) / (dx * dx + dy * dy || 1)));
+    if (Math.hypot(p[k] + t * dx - x, p[k + 1] + t * dy - y) < r) return true;
+  }
+  return false;
+}
+
 // The character closest to a point. Being on the right line matters more than being near sideways.
 export function nearest(boxes, x, y) {
   let best = null, cost = Infinity;

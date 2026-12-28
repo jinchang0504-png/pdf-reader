@@ -1,11 +1,11 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, nearest, lineBoxes, LIMITS } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, rubs, nearest, lineBoxes, LIMITS } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
-const prefs = { bg: 'white', font: 22, color: 'yellow', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
+const prefs = { bg: 'white', font: 22, color: 'yellow', pen: 'black', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
   kinds: [],
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 // An earlier version came with four kinds the user did not want. Renamed ones are the user's own and stay.
@@ -248,8 +248,8 @@ $('nameDone').onclick = () => bookName.blur();
 $('choiceOpen').onclick = () => openBook(prefs.selected);
 $('choiceDrop').onclick = async () => {
   const b = chosen();
-  if (!confirm(`"${b.name}"을(를) 책장에서 뺄까요? 읽던 위치, 하이라이트, 메모도 사라져요. 원본 파일은 그대로 남아요.`)) return;
-  await db('readwrite', (books, files) => { books.delete(b.id); files.delete(b.id); });
+  if (!confirm(`"${b.name}"을(를) 책장에서 뺄까요? 읽던 위치, 하이라이트, 메모, 손글씨도 사라져요. 원본 파일은 그대로 남아요.`)) return;
+  await db('readwrite', (books, files) => { books.delete(b.id); files.delete(IDBKeyRange.bound(b.id, b.id + '/\uffff')); }); // the file and its handwriting
   prefs.selected = '';
   showShelf();
 };
@@ -310,6 +310,8 @@ async function openBook(id) {
   cache = new Map();
   chars = new Map();
   texts = [];
+  hand = new Map();
+  undos = [];
   toc = hit = null;
   $('word').value = '';
   book.notes ||= [];
@@ -340,6 +342,7 @@ function closeBook() {
   stage.replaceChildren();
   $('leaf').replaceChildren();
   closeMenu();
+  setWriting(false);
   $('zoom').hidden = $('popup').hidden = $('placing').hidden = true;
   $('reader').hidden = true;
   $('shelf').hidden = false;
@@ -401,7 +404,7 @@ function render(n) {
       canvas.width = Math.round(L.w * z * dpr);
       canvas.height = Math.round(L.h * z * dpr);
       const viewport = L.page.getViewport({ scale, offsetX: -L.crop[0] * full.width, offsetY: -L.crop[1] * full.height });
-      await L.page.render({ canvas, viewport }).promise;
+      await Promise.all([L.page.render({ canvas, viewport }).promise, loadHand(n)]);
       const sheet = document.createElement('div');
       sheet.className = 'sheet';
       const over = document.createElement('div');
@@ -609,6 +612,7 @@ async function show(dir = 0, seek = null) {
       } else old?.remove();
     }
     drawBody();
+    if (handOn) showPens();
     $('slider').value = book.page;
     $('away').hidden = !book.away;
     if (book.away) $('away').textContent = `← ${book.away.page}쪽으로 돌아가기`;
@@ -725,6 +729,7 @@ function drawNotes() {
         if (col.width) els.push(boxEl('ribbon', { l: l - 18, r: l + width, t: g.b, b: g.b }, 'px'));
       }
     }
+    if (v.sheet && hand.get(v.n)?.length) els.push(handSvg(v));
     v.over.replaceChildren(...els);
   }
   $('pageMemo').hidden = !views.some(v => pageNote(v.n));
@@ -777,6 +782,113 @@ async function addHighlight(v, { start = -1, end = -1, boxes: drawn }) {
   drawNotes();
   openPopup(note);
 }
+
+// ---------- handwriting ----------
+// Kept page by page in the files store under "<book id>/<page>": [{c: colour, p: [x, y, x, y, ...]}].
+// Both x and y count in 1/10000 of the page width, so strokes stay on their words at any zoom. They may lie outside the page.
+// ponytail: one line width; add pressure or widths if the user asks
+let hand = new Map(), undos = [], handOn = false, pen = null;
+const PEN = 27; // line width in the same unit
+async function loadHand(n) {
+  const all = hand, key = `${book.id}/${n}`;
+  if (all.has(n)) return;
+  const saved = await db('readonly', (_, files) => files.get(key));
+  if (!all.has(n)) all.set(n, saved || []);
+}
+function setHand(n, strokes) { // strokes are never changed in place, so old lists serve as undo steps
+  const had = !!hand.get(n)?.length;
+  hand.set(n, strokes);
+  const key = `${book.id}/${n}`;
+  db('readwrite', (_, files) => { strokes.length ? files.put(strokes, key) : files.delete(key); })
+    .catch(e => { console.error(e); toast('손글씨를 저장하지 못했어요. 저장 공간을 확인해 주세요'); });
+  if (had !== !!strokes.length) { // the pages listed in 내 노트
+    book.hand = (book.hand || []).filter(p => p !== n).concat(strokes.length ? n : []);
+    persist();
+  }
+}
+// Where the visible part of a page starts, and how many units one screen pixel is.
+function handFrame(v) {
+  const [l, t, r, b] = v.L.crop, k = (r - l) * 1e4 / v.box.w;
+  const x0 = l * 1e4, y0 = t / (b - t) * v.box.h * k;
+  return { x0, y0, k, sx: x0 - v.box.left * k, sy: y0 - v.box.top * k }; // sx, sy: the screen's own corner
+}
+const svgEl = (tag, attrs) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const a in attrs) e.setAttribute(a, attrs[a]); return e; };
+function handSvg(v) {
+  const { x0, y0, k } = handFrame(v);
+  const svg = svgEl('svg', { class: 'hand', viewBox: `${x0} ${y0} ${v.box.w * k} ${v.box.h * k}`, 'stroke-width': PEN });
+  svg.append(...hand.get(v.n).map(s => svgEl('path', { class: s.c, d: strokePath(s.p) })));
+  return svg;
+}
+function onWrite(e, type, X, Y) {
+  if (type === 'down') {
+    settle();
+    const v = viewAt(X);
+    if (!v?.sheet) return;
+    pen = { id: e.pointerId, v, ...handFrame(v), p: [], old: hand.get(v.n) || [],
+      rub: prefs.pen === 'rub' || e.button === 2 || e.button === 5 }; // the S Pen's side button also erases
+    if (!pen.rub) {
+      const svg = svgEl('svg', { class: 'hand', 'stroke-width': PEN / pen.k });
+      svg.append(pen.line = svgEl('path', { class: prefs.pen }));
+      $('preview').replaceChildren(svg);
+    }
+  }
+  if (!pen || pen.id !== e.pointerId) return;
+  const { v, k, sx, sy, p } = pen, o = stage.getBoundingClientRect();
+  const more = type === 'move' && e.getCoalescedEvents?.() || [];
+  for (const q of more.length ? more : [e]) {
+    const x = q.clientX - o.left, y = q.clientY - o.top;
+    if (pen.rub) {
+      const [px, py] = pen.at || [x, y], n = Math.ceil(Math.hypot(x - px, y - py) / 8) || 1; // a fast pen skips; rub the whole way
+      pen.at = [x, y];
+      const way = Array.from({ length: n }, (_, i) => [px + (x - px) * (i + 1) / n, py + (y - py) * (i + 1) / n]);
+      const now = hand.get(v.n) || [], left = now.filter(s => !way.some(([x, y]) => rubs(s.p, sx + x * k, sy + y * k, 10 * k)));
+      if (left.length < now.length) { hand.set(v.n, left); drawNotes(); }
+    } else if (!p.length || type === 'move' && Math.hypot(x - p.at(-2), y - p.at(-1)) >= 1) p.push(x, y);
+  }
+  if (pen.line) pen.line.setAttribute('d', strokePath(p));
+  if (type === 'move' || type === 'down') return;
+  const { old, rub } = pen;
+  pen = null;
+  const now = rub ? hand.get(v.n) || [] : [...old, { c: prefs.pen, p: p.map((q, i) => Math.round((i % 2 ? sy : sx) + q * k)) }];
+  if (now.length !== old.length) {
+    hand.set(v.n, old);
+    setHand(v.n, now);
+    undos.push({ page: v.n, old });
+    if (undos.length > 100) undos.shift();
+    showPens();
+    drawNotes();
+  }
+  $('preview').replaceChildren();
+}
+const undoable = () => undos.findLastIndex(u => views.some(v => v.n === u.page));
+function showPens() {
+  for (const b of $('pens').querySelectorAll('[data-pen]')) b.setAttribute('aria-pressed', b.dataset.pen === prefs.pen);
+  $('undo').disabled = undoable() < 0;
+}
+function setWriting(on) {
+  handOn = on;
+  $('popup').hidden = true;
+  $('pens').hidden = !on;
+  $('strip').classList.toggle('writing', on);
+  if (!on) return;
+  showPens();
+  if (!$('hint').hidden) { $('hint').hidden = true; prefs.taught = true; savePrefs(); }
+  if (book.text) { setText(false); toast('손글씨는 원본 쪽에 써요. 원본으로 바꿨어요'); }
+  else toast(prefs.penOnly ? 'S펜으로 써 보세요. 쪽을 넘기려면 완료를 누르세요' : 'S펜으로 써 보세요. 쪽은 손가락으로 넘겨요');
+}
+$('write').onclick = () => setWriting(true);
+$('writeDone').onclick = () => setWriting(false);
+$('undo').onclick = () => {
+  const [u] = undos.splice(undoable(), 1);
+  setHand(u.page, u.old);
+  showPens(); drawNotes();
+};
+$('pens').addEventListener('click', e => {
+  const b = e.target.closest('[data-pen]');
+  if (!b) return;
+  prefs.pen = b.dataset.pen;
+  savePrefs(); showPens();
+});
 
 function noteAt(x, y) {
   const o = stage.getBoundingClientRect();
@@ -1022,8 +1134,10 @@ const listed = () => book.notes.filter(n => !only || n.kind === only)
 function listNotes() {
   for (const b of $('filter').children) if (b.dataset.k !== undefined) b.setAttribute('aria-pressed', b.dataset.k === only);
   const list = listed();
+  if (!only) list.push(...(book.hand || []).map(page => ({ page, memo: '손글씨' })));
+  list.sort((a, b) => a.page - b.page);
   $('noNotes').hidden = list.length > 0;
-  $('copyNotes').disabled = !list.length;
+  $('copyNotes').disabled = !listed().length;
   $('noteList').replaceChildren(...list.map(n => {
     const b = document.createElement('button');
     b.className = 'note';
@@ -1050,9 +1164,11 @@ function onPointer(e) {
   if (!pdf || !$('zoom').hidden) return;
   const type = { pointerdown: 'down', pointermove: 'move', pointerup: 'up', pointercancel: 'cancel' }[e.type];
   const o = stage.getBoundingClientRect(), X = e.clientX - o.left, Y = e.clientY - o.top;
-  onDrag(e, type, X, Y);
+  const write = e.pointerType !== 'touch' && (pen || handOn && !menuOpen() && $('placing').hidden);
+  if (write) onWrite(e, type, X, Y); else onDrag(e, type, X, Y);
   const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: X, y: Y,
     size: Math.max(e.width, e.height), t: e.timeStamp });
+  if (write) return; // the filter only had to know that the pen is in use
   if (!r) return;
   if (r.swipe && !prefs.lock && $('placing').hidden) r.swipe === 'down' ? openMenu(panel) : closeMenu();
   const { W, H } = size();
@@ -1114,6 +1230,7 @@ $('fullBtn').onclick = () => setPaper(false);
 $('paperBtn').onclick = () => setPaper(true);
 $('logBtn').onclick = () => { prefs.log = !prefs.log; applyPrefs(); };
 async function setText(on) {
+  if (on) setWriting(false);
   if (on && !await textView(book.page)) return toast('이 쪽에는 읽어올 글자가 없어요. 배율 조절을 써 주세요');
   book.text = on;
   book.step = 0;

@@ -1,6 +1,6 @@
 // Run: node touch.test.mjs
 import assert from 'node:assert/strict';
-import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, nearest, lineBoxes } from './touch.js';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, rubs, nearest, lineBoxes } from './touch.js';
 
 const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
 const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
@@ -63,6 +63,11 @@ const found = findIn('큰 의 지를 Will', '의지');
 assert.deepEqual([found.length, found[0].start, found[0].end, found[0].before, found[0].hit, found[0].after], [1, 1, 3, '큰 ', '의 지', '를 Will']);
 assert.equal(findIn('Will will', 'WILL').length, 2);
 assert.deepEqual(findIn('아무 글', ' '), []);
+assert.equal(strokePath([5, 6]), 'M5 6h.01');
+assert.equal(strokePath([0, 0, 10, 0, 20, 10]), 'M0 0Q10 0 15 5L20 10');
+assert.equal(rubs([0, 0, 100, 0], 50, 4, 5), true, 'between two far points');
+assert.equal(rubs([0, 0, 100, 0], 50, 6, 5), false);
+assert.equal(rubs([3, 3], 4, 4, 5), true);
 const bx = [{ l: 0, t: 0, r: 10, b: 10 }, { l: 12, t: 0, r: 20, b: 10 }, { l: 0, t: 20, r: 10, b: 30 }];
 assert.equal(nearest(bx, 18, 13).box, bx[1]);
 assert.equal(nearest([], 1, 1), null);
