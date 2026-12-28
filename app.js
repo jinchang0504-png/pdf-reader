@@ -314,6 +314,8 @@ async function openBook(id) {
   $('word').value = '';
   book.notes ||= [];
   book.opened = Date.now();
+  prefs.last = id;
+  sessionStorage.removeItem('pdf-reader-at');
   $('slider').max = book.pages;
   prefs.selected = id;
   shelf?.pause();
@@ -341,6 +343,8 @@ function closeBook() {
   $('zoom').hidden = $('popup').hidden = $('placing').hidden = true;
   $('reader').hidden = true;
   $('shelf').hidden = false;
+  sessionStorage.setItem('pdf-reader-at', 'shelf'); // a refresh stays on the shelf, a new start opens the last book
+  tint();
   if (document.fullscreenElement) document.exitFullscreen();
   showShelf();
 }
@@ -357,6 +361,13 @@ addEventListener('pointerdown', stayAwake, true);
 document.addEventListener('visibilitychange', stayAwake); // the browser drops the lock whenever the app is hidden
 addEventListener('popstate', closeBook);
 $('back').onclick = () => history.back();
+
+// Android paints its own strips at the top and bottom of the screen in these colours, so they follow what is shown.
+function tint() {
+  const reader = $('reader');
+  const c = reader.hidden || reader.dataset.look ? '#1d120b' : getComputedStyle(reader).getPropertyValue('--paper').trim();
+  document.body.style.background = document.querySelector('meta[name=theme-color]').content = c;
+}
 
 // Size of a page at zoom 1, where the cropped page just fits its box.
 async function layout(n) {
@@ -443,6 +454,7 @@ const stepAt = (v, { y }) => Math.max(0, Math.floor(((y - v.L.crop[1]) / (v.L.cr
 // The desk, the book boards and the pages already read (left) and still to come (right).
 function drawBody() {
   $('reader').dataset.look = prefs.paper ? spreadOn() || book.text && wide() ? 'spread' : 'single' : '';
+  tint();
   if (!prefs.paper) return;
   const done = book.page / book.pages, most = Math.min(13, 4 + book.pages / 40);
   $('body').style.setProperty('--l', 2 + done * most + 'px');
@@ -1178,8 +1190,8 @@ addEventListener('resize', () => {
 
 // Reading is what this app is for: it opens on the page read last. The shelf is one tap away.
 (async () => {
-  const last = (await db('readonly', books => books.getAll())).filter(b => b.page > 1 || b.step || b.away || b.notes?.length || b.mark).sort((a, b) => b.opened - a.opened)[0];
-  if (last) await openBook(last.id);
+  const last = prefs.last && await db('readonly', books => books.getKey(prefs.last));
+  if (last && !sessionStorage.getItem('pdf-reader-at')) await openBook(last);
   if (!pdf) await showShelf();
 })().catch(e => { console.error(e); toast('책장을 열 수 없어요. 시크릿 모드라면 일반 창에서 열어 주세요.'); });
 
