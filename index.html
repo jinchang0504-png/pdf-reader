@@ -134,16 +134,23 @@ button:disabled { opacity:.45; }
 #pageMemo, #away { left:0; } #away { font-weight:700; } #away:not([hidden]) + #pageMemo { display:none; } #penBadge { right:64px; touch-action:none; }
 #write { right:0; width:64px; padding:0; opacity:.5; } #write svg { display:block; margin:auto; }
 #strip.writing > button { display:none; }
-#pens { height:40px; padding:0 20px; display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; }
+#pens { height:40px; padding:0 20px; display:grid; grid-template-columns:1.3fr repeat(6,.6fr) repeat(3,1fr); }
 #strip #pens button { position:static; padding:0; font-size:14px; }
-#pens [data-pen=rub][aria-pressed=true] { font-weight:700; box-shadow:inset 0 -3px currentColor; border-radius:0; }
-#pens #writeDone { font-weight:700; }
+#pens #rub[aria-pressed=true] { font-weight:700; box-shadow:inset 0 -3px currentColor; border-radius:0; }
+#pens :is(#writeDone,#nibBtn) { font-weight:700; } #strip #pens button[aria-pressed=true] { background:none; color:inherit; }
 #pens i { display:block; width:22px; height:22px; margin:auto; border-radius:50%; background:var(--pen); box-shadow:0 0 0 1px rgba(128,128,128,.5); }
 #pens [aria-pressed=true] i { box-shadow:0 0 0 3px var(--paper),0 0 0 5px var(--pen); }
-.black { --pen:#1d1d1f; } .red { --pen:#c8372d; } .blue { --pen:#1f5fbf; }
-[data-theme=night] .black { --pen:#e0e0e0; } [data-theme=night] .red { --pen:#ff7b6e; } [data-theme=night] .blue { --pen:#7fb0ff; }
+.black { --pen:#1d1d1f; } .red { --pen:#c8372d; } .blue { --pen:#1f5fbf; } .green { --pen:#2b7d3f; } .yellow { --pen:#e0a100; } .purple { --pen:#7a45b5; }
+[data-theme=night] .black { --pen:#e0e0e0; } [data-theme=night] .red { --pen:#ff7b6e; } [data-theme=night] .blue { --pen:#7fb0ff; } [data-theme=night] .green { --pen:#7ed492; } [data-theme=night] .yellow { --pen:#ffd257; } [data-theme=night] .purple { --pen:#c39bf0; }
+#reader .marker .black { --pen:#d2d2d2; } #reader .marker .red { --pen:#ffb8cf; } #reader .marker .blue { --pen:#afd6ff; } #reader .marker .green { --pen:#a8e6a1; } #reader .marker .yellow { --pen:#ffe566; } #reader .marker .purple { --pen:#dcc6ff; }
 .hand { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; }
-.hand path { fill:none; stroke:var(--pen); stroke-linecap:round; stroke-linejoin:round; }
+.hand path, #nib path { fill:none; stroke:var(--pen); stroke-linecap:round; stroke-linejoin:round; }
+.hand path.nib, #nib path.nib { fill:var(--pen); stroke:none; }
+svg.marker { mix-blend-mode:multiply; } [data-theme=night] svg.marker { mix-blend-mode:screen; opacity:.4; }
+#nib { position:absolute; z-index:1; top:40px; left:0; right:0; padding:8px 20px; background:var(--paper); color:var(--ink); border-bottom:1px solid var(--line); box-shadow:0 14px 20px -12px rgba(0,0,0,.35); }
+#nib button { min-height:64px; padding:4px 0; font-size:14px; line-height:1.3; background:var(--paper); color:var(--ink); overflow:hidden; }
+#nib button[aria-pressed=true] { border:2px solid var(--pick); font-weight:700; }
+#nib svg { display:block; width:72px; max-width:100%; height:32px; margin:auto; }
 .bar { position:absolute; left:0; right:0; color:var(--ink); background:var(--paper); transition:transform .24s ease-out,visibility 0s; }
 #tools, #placing { border-bottom:1px solid var(--line); } #track { border-top:1px solid var(--line); }
 /* One six-column grid for the whole menu, so every button sits under a tab. */
@@ -165,7 +172,7 @@ button:disabled { opacity:.45; }
 .set:first-child { border:0; }
 #panel :is(.set,.pair,#filter) button { padding:0 4px; }
 #setMark { grid-column:3; } #memoDelete { grid-column:5; } #copyNotes { grid-column:6; }
-@media (max-width:560px) { #panel :is(.set,.pair,#filter) button, #tools button { font-size:13px; line-height:1.25; } #panel :is(.set,.pair,#filter) button { padding:0; } #tools, #track { padding-inline:12px; } #slider { grid-column:2/5; } #left { grid-column:5/7; } #panelIn > * { padding-inline:12px; } #tools, #track, #filter, .set, .pair { gap:4px; } }
+@media (max-width:560px) { #panel :is(.set,.pair,#filter) button, #tools button { font-size:13px; line-height:1.25; } #panel :is(.set,.pair,#filter) button { padding:0; } #strip #pens button { font-size:11px; } #pens { padding:0 8px; } #pens i { width:16px; height:16px; } #nib button { font-size:12px; } #tools, #track { padding-inline:12px; } #slider { grid-column:2/5; } #left { grid-column:5/7; } #panelIn > * { padding-inline:12px; } #tools, #track, #filter, .set, .pair { gap:4px; } }
 summary { min-height:63px; display:flex; align-items:center; border-top:1px solid var(--line); color:var(--dim); cursor:pointer; }
 summary::after { content:"▾"; margin-left:6px; } [open] > summary::after { content:"▴"; }
 @media (prefers-reduced-motion:reduce) { .bar, #panel { transition:none !important; } }
@@ -204,8 +211,9 @@ summary::after { content:"▾"; margin-left:6px; } [open] > summary::after { con
     <button id="lock"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="currentColor"/><path class="shut" d="M8 11V8a4 4 0 0 1 8 0v3"/><path class="ajar" d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg></button>
     <button id="penBadge" hidden>펜 전용 · 길게 눌러 끄기</button>
     <button id="write" aria-label="손글씨 쓰기"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-5L16 4l4 4L9 19z"/></svg></button>
-    <div id="pens" hidden><button data-pen="black" aria-label="검정"><i class="black"></i></button><button data-pen="red" aria-label="빨강"><i class="red"></i></button><button data-pen="blue" aria-label="파랑"><i class="blue"></i></button><button data-pen="rub">지우개</button><button id="undo">되돌리기</button><button id="writeDone">완료</button></div>
+    <div id="pens" hidden><button id="nibBtn" aria-expanded="false"></button><button data-ink="black" aria-label="검정"><i class="black"></i></button><button data-ink="red" aria-label="빨강"><i class="red"></i></button><button data-ink="blue" aria-label="파랑"><i class="blue"></i></button><button data-ink="green" aria-label="초록"><i class="green"></i></button><button data-ink="yellow" aria-label="노랑"><i class="yellow"></i></button><button data-ink="purple" aria-label="보라"><i class="purple"></i></button><button id="rub">지우개</button><button id="undo">되돌리기</button><button id="writeDone">완료</button></div>
   </div>
+  <div id="nib" hidden><div class="set"><span>펜</span><div id="nibs"></div></div><div class="set"><span>굵기</span><div id="widths"></div></div></div>
   <div id="popup" hidden>
     <button class="dot yellow" data-c="yellow" aria-label="노랑"></button><button class="dot green" data-c="green" aria-label="초록"></button><button class="dot pink" data-c="pink" aria-label="분홍"></button>
     <button id="popMemo">메모 쓰기</button><button id="popDelete">지우기</button>

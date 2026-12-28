@@ -1,11 +1,11 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, rubs, nearest, lineBoxes, LIMITS } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes, LIMITS } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
-const prefs = { bg: 'white', font: 22, color: 'yellow', pen: 'black', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
+const prefs = { bg: 'white', font: 22, color: 'yellow', pen: 'ball', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
   kinds: [],
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
 // An earlier version came with four kinds the user did not want. Renamed ones are the user's own and stay.
@@ -729,7 +729,7 @@ function drawNotes() {
         if (col.width) els.push(boxEl('ribbon', { l: l - 18, r: l + width, t: g.b, b: g.b }, 'px'));
       }
     }
-    if (v.sheet && hand.get(v.n)?.length) els.push(handSvg(v));
+    if (v.sheet) els.push(...handSvgs(v));
     v.over.replaceChildren(...els);
   }
   $('pageMemo').hidden = !views.some(v => pageNote(v.n));
@@ -784,11 +784,23 @@ async function addHighlight(v, { start = -1, end = -1, boxes: drawn }) {
 }
 
 // ---------- handwriting ----------
-// Kept page by page in the files store under "<book id>/<page>": [{c: colour, p: [x, y, x, y, ...]}].
+// Kept page by page in the files store under "<book id>/<page>": [{c: colour, p: [x, y, x, y, ...], w: line width,
+// r: half width at every point for pens that follow the pressure, m: 1 for the marker}].
 // Both x and y count in 1/10000 of the page width, so strokes stay on their words at any zoom. They may lie outside the page.
-// ponytail: one line width; add pressure or widths if the user asks
 let hand = new Map(), undos = [], handOn = false, pen = null;
-const PEN = 27; // line width in the same unit
+const NIBS = { ball: ['볼펜', 1], fountain: ['만년필', 1.2], brush: ['붓펜', 1.6], marker: ['형광펜', 7] }; // name, width factor
+const WIDTHS = [14, 20, 27, 38, 54]; // in the same unit
+if (!NIBS[prefs.pen]) prefs.pen = 'ball'; // the first version kept a colour here
+prefs.nibs = { ball: { c: 'black', w: 2 }, fountain: { c: 'black', w: 2 }, brush: { c: 'black', w: 2 }, marker: { c: 'yellow', w: 2 }, ...prefs.nibs }; // each pen keeps its own colour and width
+let rubbing = false;
+const nibWidth = (kind, w) => WIDTHS[w] * NIBS[kind][1];
+// A stroke in any unit. force is the pressure at every point.
+function makeStroke(kind, c, w, p, force) {
+  const s = { c, w, p };
+  if (kind === 'marker') s.m = 1;
+  if (kind === 'fountain' || kind === 'brush') s.r = nibRadii(p, force, w, kind === 'brush');
+  return s;
+}
 async function loadHand(n) {
   const all = hand, key = `${book.id}/${n}`;
   if (all.has(n)) return;
@@ -813,22 +825,33 @@ function handFrame(v) {
   return { x0, y0, k, sx: x0 - v.box.left * k, sy: y0 - v.box.top * k }; // sx, sy: the screen's own corner
 }
 const svgEl = (tag, attrs) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const a in attrs) e.setAttribute(a, attrs[a]); return e; };
-function handSvg(v) {
-  const { x0, y0, k } = handFrame(v);
-  const svg = svgEl('svg', { class: 'hand', viewBox: `${x0} ${y0} ${v.box.w * k} ${v.box.h * k}`, 'stroke-width': PEN });
-  svg.append(...hand.get(v.n).map(s => svgEl('path', { class: s.c, d: strokePath(s.p) })));
-  return svg;
+function strokeEl(s) {
+  const e = svgEl('path', {});
+  drawStroke(e, s);
+  return e;
+}
+function drawStroke(e, s) {
+  e.setAttribute('class', s.c + (s.r ? ' nib' : ''));
+  e.setAttribute('d', s.r ? nibPath(s.p, s.r) : strokePath(s.p));
+  if (!s.r) e.setAttribute('stroke-width', s.w || 27); // strokes from the first version have no width
+}
+function handSvgs(v) { // the marker lies under the ink
+  const { x0, y0, k } = handFrame(v), viewBox = `${x0} ${y0} ${v.box.w * k} ${v.box.h * k}`;
+  v.hand = ['hand marker', 'hand'].map(cls => svgEl('svg', { class: cls, viewBox }));
+  for (const s of hand.get(v.n) || []) v.hand[s.m ? 0 : 1].append(strokeEl(s));
+  return v.hand;
 }
 function onWrite(e, type, X, Y) {
   if (type === 'down') {
     settle();
     const v = viewAt(X);
     if (!v?.sheet) return;
-    pen = { id: e.pointerId, v, ...handFrame(v), p: [], old: hand.get(v.n) || [],
-      rub: prefs.pen === 'rub' || e.button === 2 || e.button === 5 }; // the S Pen's side button also erases
+    const nib = prefs.nibs[prefs.pen];
+    pen = { id: e.pointerId, v, ...handFrame(v), p: [], force: [], kind: prefs.pen, c: nib.c, w: nibWidth(prefs.pen, nib.w), old: hand.get(v.n) || [],
+      rub: rubbing || e.button === 2 || e.button === 5 }; // the S Pen's side button also erases
     if (!pen.rub) {
-      const svg = svgEl('svg', { class: 'hand', 'stroke-width': PEN / pen.k });
-      svg.append(pen.line = svgEl('path', { class: prefs.pen }));
+      const svg = svgEl('svg', { class: pen.kind === 'marker' ? 'hand marker' : 'hand' });
+      svg.append(pen.line = svgEl('path', {}));
       $('preview').replaceChildren(svg);
     }
   }
@@ -841,32 +864,78 @@ function onWrite(e, type, X, Y) {
       const [px, py] = pen.at || [x, y], n = Math.ceil(Math.hypot(x - px, y - py) / 8) || 1; // a fast pen skips; rub the whole way
       pen.at = [x, y];
       const way = Array.from({ length: n }, (_, i) => [px + (x - px) * (i + 1) / n, py + (y - py) * (i + 1) / n]);
-      const now = hand.get(v.n) || [], left = now.filter(s => !way.some(([x, y]) => rubs(s.p, sx + x * k, sy + y * k, 10 * k)));
+      const now = hand.get(v.n) || [], left = now.filter(s => !way.some(([x, y]) => rubs(s.p, sx + x * k, sy + y * k, 10 * k + (s.w || 27) / 2)));
       if (left.length < now.length) { hand.set(v.n, left); drawNotes(); }
-    } else if (!p.length || type === 'move' && Math.hypot(x - p.at(-2), y - p.at(-1)) >= 1) p.push(x, y);
+    } else if (!p.length || type === 'move' && Math.hypot(x - p.at(-2), y - p.at(-1)) >= 1) { p.push(x, y); pen.force.push(q.pressure || 0.5); }
   }
-  if (pen.line) pen.line.setAttribute('d', strokePath(p));
+  if (pen.line) drawStroke(pen.line, makeStroke(pen.kind, pen.c, pen.w / k, p, pen.force));
   if (type === 'move' || type === 'down') return;
-  const { old, rub } = pen;
+  const { old, rub, kind, c, w, force } = pen;
   pen = null;
-  const now = rub ? hand.get(v.n) || [] : [...old, { c: prefs.pen, p: p.map((q, i) => Math.round((i % 2 ? sy : sx) + q * k)) }];
+  const now = rub ? hand.get(v.n) || [] : [...old, makeStroke(kind, c, w, p.map((q, i) => Math.round((i % 2 ? sy : sx) + q * k)), force)];
+  if (!rub && now.at(-1).r) now.at(-1).r = now.at(-1).r.map(q => +q.toFixed(1));
   if (now.length !== old.length) {
     hand.set(v.n, old);
     setHand(v.n, now);
     undos.push({ page: v.n, old });
     if (undos.length > 100) undos.shift();
     showPens();
-    drawNotes();
+    if (rub || !v.hand?.[0].isConnected) drawNotes();
+    else v.hand[now.at(-1).m ? 0 : 1].append(strokeEl(now.at(-1))); // a full page has a thousand strokes: add only the new one
   }
   $('preview').replaceChildren();
 }
 const undoable = () => undos.findLastIndex(u => views.some(v => v.n === u.page));
 function showPens() {
-  for (const b of $('pens').querySelectorAll('[data-pen]')) b.setAttribute('aria-pressed', b.dataset.pen === prefs.pen);
+  const nib = prefs.nibs[prefs.pen];
+  $('nibBtn').textContent = NIBS[prefs.pen][0] + ($('nib').hidden ? ' ▾' : ' ▴');
+  $('nibBtn').setAttribute('aria-expanded', !$('nib').hidden);
+  $('pens').className = prefs.pen; // the marker has paler colours
+  $('rub').setAttribute('aria-pressed', rubbing);
+  for (const b of $('pens').querySelectorAll('[data-ink]')) b.setAttribute('aria-pressed', !rubbing && b.dataset.ink === nib.c);
   $('undo').disabled = undoable() < 0;
 }
+// Pens and widths, each shown by a line drawn with it.
+function sample(kind, w, c) {
+  const p = [], force = [];
+  for (let i = 0; i <= 24; i++) { p.push(8 + i * 2.35, 16 - 7 * Math.sin(i / 24 * 2 * Math.PI)); force.push(0.15 + 0.6 * Math.sin(i / 24 * Math.PI)); }
+  const svg = svgEl('svg', { viewBox: '0 0 72 32', 'aria-hidden': true, class: kind === 'marker' ? 'marker' : '' });
+  svg.append(strokeEl(makeStroke(kind, c, nibWidth(kind, w) * 0.08, p, force)));
+  return svg;
+}
+function showNibs() {
+  const option = (on, parts, pick, label) => {
+    const b = document.createElement('button');
+    b.append(...parts);
+    if (label) b.setAttribute('aria-label', label);
+    b.setAttribute('aria-pressed', on);
+    b.onclick = () => { pick(); rubbing = false; savePrefs(); showNibs(); showPens(); };
+    return b;
+  };
+  const mine = prefs.nibs[prefs.pen];
+  $('nibs').replaceChildren(...Object.keys(NIBS).map(kind => option(kind === prefs.pen, [sample(kind, prefs.nibs[kind].w, prefs.nibs[kind].c), NIBS[kind][0]], () => { prefs.pen = kind; })));
+  $('widths').replaceChildren(...WIDTHS.map((_, w) => option(w === mine.w, [sample(prefs.pen, w, mine.c)], () => { mine.w = w; }, `굵기 ${w + 1}`)));
+}
+function openNibs(on) {
+  if ($('nib').hidden === !on) return;
+  $('nib').hidden = !on;
+  if (on) {
+    $('toast').hidden = true; // it would lie over the pens
+    showNibs();
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) $('nib').animate([{ clipPath: 'inset(0 0 100% 0)' }, { clipPath: 'inset(0 0 -30px 0)' }], { duration: 200, easing: 'ease-out' });
+  }
+  showPens();
+}
+$('nibBtn').onclick = () => {
+  if (!rubbing) return openNibs($('nib').hidden);
+  rubbing = false; // from the eraser back to the pen
+  showPens();
+};
+$('rub').onclick = () => { rubbing = true; openNibs(false); showPens(); };
 function setWriting(on) {
   handOn = on;
+  rubbing = false;
+  openNibs(false);
   $('popup').hidden = true;
   $('pens').hidden = !on;
   $('strip').classList.toggle('writing', on);
@@ -884,10 +953,12 @@ $('undo').onclick = () => {
   showPens(); drawNotes();
 };
 $('pens').addEventListener('click', e => {
-  const b = e.target.closest('[data-pen]');
+  const b = e.target.closest('[data-ink]');
   if (!b) return;
-  prefs.pen = b.dataset.pen;
+  prefs.nibs[prefs.pen].c = b.dataset.ink;
+  rubbing = false;
   savePrefs(); showPens();
+  if (!$('nib').hidden) showNibs();
 });
 
 function noteAt(x, y) {
@@ -1164,6 +1235,7 @@ function onPointer(e) {
   if (!pdf || !$('zoom').hidden) return;
   const type = { pointerdown: 'down', pointermove: 'move', pointerup: 'up', pointercancel: 'cancel' }[e.type];
   const o = stage.getBoundingClientRect(), X = e.clientX - o.left, Y = e.clientY - o.top;
+  if (type === 'down') openNibs(false);
   const write = e.pointerType !== 'touch' && (pen || handOn && !menuOpen() && $('placing').hidden);
   if (write) onWrite(e, type, X, Y); else onDrag(e, type, X, Y);
   const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: X, y: Y,

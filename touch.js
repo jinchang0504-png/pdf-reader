@@ -203,6 +203,34 @@ export function strokePath(p) {
   for (let k = 2; k < p.length - 2; k += 2) d += `Q${p[k]} ${p[k + 1]} ${(p[k] + p[k + 2]) / 2} ${(p[k + 1] + p[k + 3]) / 2}`;
   return d + `L${p.at(-2)} ${p.at(-1)}`;
 }
+// Pens whose line follows the pressure: the half width at every point. force: 0 to 1 for each point.
+export function nibRadii(p, force, w, brush) {
+  const [least, gain] = brush ? [0.1, 2.2] : [0.45, 1.2];
+  let f = force[0];
+  const r = force.map(q => w / 2 * (least + gain * (f = f * 0.6 + q * 0.4))); // evened out, sensors jump
+  if (brush && r.length > 1) for (const step of [1, -1]) { // pointed ends
+    for (let i = step > 0 ? 0 : r.length - 1, far = 0; r[i] !== undefined && far < w * 2; i += step) {
+      r[i] *= 0.2 + 0.8 * far / (w * 2);
+      if (r[i + step] !== undefined) far += Math.hypot(p[2 * (i + step)] - p[2 * i], p[2 * (i + step) + 1] - p[2 * i + 1]);
+    }
+  }
+  return r;
+}
+// Outline of a stroke with a half width of its own at every point, to be filled.
+export function nibPath(p, r) {
+  const n = r.length, f = v => +v.toFixed(1), left = [], right = [];
+  const round = i => `M${f(p[2 * i] - r[i])} ${f(p[2 * i + 1])}a${f(r[i])} ${f(r[i])} 0 1 0 ${f(2 * r[i])} 0a${f(r[i])} ${f(r[i])} 0 1 0 ${f(-2 * r[i])} 0z`;
+  if (n === 1) return round(0);
+  let d = round(0) + round(n - 1);
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), x = p[2 * i], y = p[2 * i + 1];
+    const dx = p[2 * b] - p[2 * a], dy = p[2 * b + 1] - p[2 * a + 1], len = Math.hypot(dx, dy) || 1;
+    left.push(f(x - dy / len * r[i]), f(y + dx / len * r[i]));
+    right.unshift(f(x + dy / len * r[i]), f(y - dx / len * r[i]));
+    if ((x - p[2 * a]) * (p[2 * b] - x) + (y - p[2 * a + 1]) * (p[2 * b + 1] - y) < 0) d += round(i); // fills the corner of a sharp turn
+  }
+  return d + strokePath(left) + strokePath(right).replace('M', 'L') + 'z';
+}
 // Does the eraser at x, y with radius r touch the stroke?
 export function rubs(p, x, y, r) {
   if (p.length === 2) return Math.hypot(p[0] - x, p[1] - y) < r;

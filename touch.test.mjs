@@ -1,6 +1,6 @@
 // Run: node touch.test.mjs
 import assert from 'node:assert/strict';
-import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, rubs, nearest, lineBoxes } from './touch.js';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes } from './touch.js';
 
 const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
 const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
@@ -67,6 +67,12 @@ assert.equal(strokePath([5, 6]), 'M5 6h.01');
 assert.equal(strokePath([0, 0, 10, 0, 20, 10]), 'M0 0Q10 0 15 5L20 10');
 assert.equal(rubs([0, 0, 100, 0], 50, 4, 5), true, 'between two far points');
 assert.equal(rubs([0, 0, 100, 0], 50, 6, 5), false);
+assert.ok(nibRadii([0, 0], [0.9], 10, true)[0] > nibRadii([0, 0], [0.1], 10, true)[0], 'pressing harder is thicker');
+const tip = nibRadii([0, 0, 50, 0, 100, 0], [0.5, 0.5, 0.5], 10, true);
+assert.ok(tip[0] < tip[1] && tip[2] < tip[1], 'pointed ends');
+assert.equal(nibPath([5, 5], [2]), 'M3 5a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z');
+assert.ok(nibPath([0, 0, 10, 0], [1, 1]).endsWith('M0 1L10 1L10 -1L0 -1z'));
+assert.equal(nibPath([0, 0, 10, 0, 0, 1], [1, 1, 1]).split('M').length, 5, 'both ends, the sharp turn, the outline');
 assert.equal(rubs([3, 3], 4, 4, 5), true);
 const bx = [{ l: 0, t: 0, r: 10, b: 10 }, { l: 12, t: 0, r: 20, b: 10 }, { l: 0, t: 20, r: 10, b: 30 }];
 assert.equal(nearest(bx, 18, 13).box, bx[1]);
