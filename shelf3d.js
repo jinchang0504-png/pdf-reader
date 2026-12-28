@@ -511,7 +511,7 @@ export function createShelf(host, { pick, open, move, label }) {
       next = arrange(kinds, width, n);
       if (next.length <= n) break;
     }
-    const looks = rows => JSON.stringify([width, dpr, PX, rows.map(r => [r.kind, r.name, r.map(({ book: b }) => [b.id, !!b.mark, b.cover.length])])]);
+    const looks = rows => JSON.stringify([width, dpr, PX, rows.map(r => [r.kind, r.name, r.map(({ book: b }) => [b.id, b.name, !!b.mark, b.cover.length])])]);
     if (shape && before === PX && looks(views.map(v => v.slots)) === looks(next) && shape === width + '/' + dpr) { // nothing to rebuild
       running = true;
       return select(selected);

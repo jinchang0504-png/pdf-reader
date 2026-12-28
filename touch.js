@@ -178,6 +178,24 @@ export function glyphs(items, measure) {
   return { raw, list };
 }
 
+// The same text as glyphs().raw, without measuring anything.
+export const rawText = items => items.map(it => it.str === undefined ? '' : it.str + (it.hasEOL ? ' ' : '')).join('');
+
+// Every place a word occurs. Spaces are ignored, because Korean lines break inside words and PDFs lose spaces.
+// start and end number characters the way glyphs().list does.
+export function findIn(raw, word) {
+  const low = c => { const l = c.toLowerCase(); return l.length === 1 ? l : c; }; // keeps one unit per character
+  const squeeze = s => { let text = ''; const pos = []; for (let k = 0; k < s.length; k++) if (!/\s/.test(s[k])) { text += low(s[k]); pos.push(k); } return { text, pos }; };
+  const { text, pos } = squeeze(raw), w = squeeze(word.normalize('NFC')).text, out = [];
+  if (!w) return out;
+  for (let at = text.indexOf(w); at >= 0; at = text.indexOf(w, at + w.length)) {
+    const a = pos[at], b = pos[at + w.length - 1] + 1, tidy = s => s.replace(/\s+/g, ' ');
+    out.push({ start: at, end: at + w.length, hit: tidy(raw.slice(a, b)),
+      before: (a > 22 ? '…' : '') + tidy(raw.slice(Math.max(0, a - 22), a)), after: tidy(raw.slice(b, b + 60)) + (b + 60 < raw.length ? '…' : '') });
+  }
+  return out;
+}
+
 // The character closest to a point. Being on the right line matters more than being near sideways.
 export function nearest(boxes, x, y) {
   let best = null, cost = Infinity;

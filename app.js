@@ -1,5 +1,5 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, nearest, lineBoxes, LIMITS } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, nearest, lineBoxes, LIMITS } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
@@ -219,6 +219,32 @@ document.addEventListener('pointerdown', e => {
 }, true);
 $('choiceKind').onclick = () => { $('kindPick').hidden = !$('kindPick').hidden; };
 
+// The name in the bottom bar turns into a text box in place.
+const bookName = $('bookName'), naming = () => $('choice').classList.contains('naming');
+$('rename').onclick = () => {
+  bookName.value = chosen().name;
+  $('choice').classList.add('naming');
+  $('kindPick').hidden = true;
+  bookName.focus();
+  bookName.select();
+};
+async function keepBookName() {
+  if (!naming()) return;
+  $('choice').classList.remove('naming');
+  const b = chosen(), name = bookName.value.trim();
+  if (!b || !name || name === b.name) return;
+  await saveBook({ ...b, name }); // a copy: the shelf compares with the old one to see that it must redraw
+  await showShelf();
+}
+bookName.onblur = () => keepBookName().catch(e => { console.error(e); toast('이름을 저장하지 못했어요'); });
+bookName.onkeydown = e => {
+  if (e.isComposing) return;
+  if (e.key === 'Escape') bookName.value = '';
+  if (['Enter', 'Escape'].includes(e.key)) bookName.blur();
+};
+$('nameDone').onmousedown = e => e.preventDefault(); // keep the focus until the click arrives
+$('nameDone').onclick = () => bookName.blur();
+
 $('choiceOpen').onclick = () => openBook(prefs.selected);
 $('choiceDrop').onclick = async () => {
   const b = chosen();
@@ -283,6 +309,9 @@ async function openBook(id) {
   boxes = new Map();
   cache = new Map();
   chars = new Map();
+  texts = [];
+  toc = hit = null;
+  $('word').value = '';
   book.notes ||= [];
   book.opened = Date.now();
   $('slider').max = book.pages;
@@ -515,6 +544,7 @@ async function show(dir = 0, seek = null) {
   const my = ++seq;
   try {
     const pages = shown(book.page);
+    if (hit && !pages.includes(hit.page)) hit = null;
     const text = book.text && await textView(book.page);
     const next = text ? [text] : await Promise.all(pages.map(render));
     if (my !== seq || !pdf) return;
@@ -670,9 +700,11 @@ function drawNotes() {
       const [cl, ct, cr, cb] = v.L.crop;
       const X = x => (x - cl) / (cr - cl) * 100, Y = y => (y - ct) / (cb - ct) * 100;
       for (const n of notes) add(n, n.rects.map(q => ({ l: X(q.l), t: Y(q.t), r: X(q.r), b: Y(q.b) })), '%');
+      if (hit?.page === v.n) for (const q of hit.rects) els.push(boxEl('hit', { l: X(q.l), t: Y(q.t), r: X(q.r), b: Y(q.b) }, '%'));
       if (mark) els.push(boxEl('ribbon', { l: 0, r: 100, t: Y(mark.y), b: Y(mark.y) }, '%'));
-    } else if (notes.length || mark) {
+    } else if (notes.length || mark || hit?.page === v.n) {
       const all = glyphsOn(v);
+      if (hit?.page === v.n) for (const q of lineBoxes(all.filter(g => g.i >= hit.i && g.i < hit.end))) els.push(boxEl('hit', q, 'px'));
       for (const n of notes) add(n, lineBoxes(all.filter(g => g.i >= n.start && g.i < n.end)), 'px');
       const g = mark && all.find(g => g.i >= mark.i);
       if (g) {
@@ -798,6 +830,7 @@ $('tools').onclick = e => {
   if (p === 'notes') { only = ''; listNotes(); }
   if (p === 'marks') $('dropMark').hidden = $('goMark').hidden = !book.mark;
   openMenu(p);
+  if (p === 'find') openFind();
 };
 $('lock').onclick = () => {
   prefs.lock = !prefs.lock;
@@ -888,6 +921,88 @@ function jump(page, spot) {
 }
 $('goMark').onclick = () => jump(book.mark.page, book.mark);
 
+// ---------- find: the contents list, or every place the typed word occurs ----------
+let texts = [], toc = null, hit = null, hunt = 0, foundTop = 0, wordTimer; // hit: {page, i, end, y, rects}, framed until the page is left
+async function readToc(doc) {
+  const rows = [];
+  const walk = async (items, depth) => {
+    for (const it of items || []) {
+      try {
+        const [ref] = (typeof it.dest === 'string' ? await doc.getDestination(it.dest) : it.dest) || [];
+        const page = Number.isInteger(ref) ? ref + 1 : ref && await doc.getPageIndex(ref) + 1;
+        if (page) rows.push({ title: it.title.trim(), page, depth });
+      } catch { /* an entry that points nowhere */ }
+      await walk(it.items, depth + 1);
+    }
+  };
+  await walk(await doc.getOutline().catch(() => null), 0);
+  return rows;
+}
+function foundRow(parts, page, go) {
+  const b = document.createElement('button'), text = document.createElement('span'), no = document.createElement('span');
+  text.append(...parts);
+  no.textContent = page;
+  b.append(text, no);
+  b.onclick = () => { foundTop = $('found').scrollTop; go(); };
+  return b;
+}
+async function find() {
+  const my = ++hunt, doc = pdf, word = $('word').value.trim(), info = $('foundInfo'), list = $('found');
+  const stale = () => my !== hunt || pdf !== doc;
+  $('wordClear').hidden = !word;
+  if (!word) {
+    const rows = toc || await readToc(doc);
+    if (stale()) return;
+    toc = rows;
+    info.textContent = rows.length ? '목차' : '이 책에는 목차가 들어 있지 않아요. 찾을 말을 적어 보세요.';
+    const now = rows.findLast(r => r.page <= shown(book.page).at(-1));
+    list.replaceChildren(...rows.map(r => {
+      const b = foundRow([r.title], r.page, () => { hit = null; jump(r.page); });
+      b.firstChild.style.paddingLeft = Math.min(r.depth, 3) * 22 + 'px';
+      if (r === now) b.className = 'now';
+      return b;
+    }));
+    const here = list.querySelector('.now');
+    if (here) list.scrollTop = here.offsetTop - list.offsetTop - list.clientHeight / 3;
+    return;
+  }
+  list.replaceChildren();
+  list.scrollTop = 0;
+  let count = 0;
+  const MOST = 300; // more than anyone scrolls through
+  for (let n = 1; n <= doc.numPages && count < MOST; n++) {
+    if (texts[n] === undefined) {
+      if (n % 10 === 1) info.textContent = `찾는 중 ${n} / ${doc.numPages}쪽`;
+      const text = await doc.getPage(n).then(p => p.getTextContent()).then(t => rawText(t.items), () => '');
+      if (stale()) return;
+      texts[n] = text;
+    }
+    const places = findIn(texts[n], word).slice(0, MOST - count);
+    count += places.length;
+    list.append(...places.map(p => {
+      const m = document.createElement('mark');
+      m.textContent = p.hit;
+      return foundRow([p.before, m, p.after], n, () => goHit(n, p).catch(console.error));
+    }));
+  }
+  info.textContent = count >= MOST ? `너무 많아서 앞에서부터 ${MOST}곳만 보여요` : count ? `${count}곳에서 찾았어요`
+    : texts.some(t => t?.trim()) ? '이 책에 없는 말이에요' : '글자가 그림으로 된 책(스캔본)이라 찾을 수 없어요';
+}
+async function goHit(page, { start, end }) {
+  const { list } = await loadChars(page);
+  const rects = lineBoxes(list.slice(start, end));
+  hit = { page, i: start, end, y: rects[0].t, rects };
+  await jump(page, hit);
+}
+function openFind() { // results stay as they were left, the contents list follows the page
+  if ($('word').value.trim()) $('found').scrollTop = foundTop;
+  else find().catch(console.error);
+}
+$('word').oninput = () => { $('wordClear').hidden = !$('word').value; clearTimeout(wordTimer); wordTimer = setTimeout(() => { if (pdf) find().catch(console.error); }, 250); };
+$('word').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) $('word').blur(); }; // puts the keyboard away
+$('wordClear').onclick = () => { $('word').value = ''; find().catch(console.error); };
+$('found').addEventListener('pointerdown', () => $('word').blur());
+
 // Everything written in this book, in page order.
 let only = '';
 const listed = () => book.notes.filter(n => !only || n.kind === only)
@@ -946,10 +1061,10 @@ function onPointer(e) {
   turn(act === 'next' ? 1 : -1);
 }
 for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) stage.addEventListener(t, onPointer);
-$('reader').addEventListener('contextmenu', e => { if (e.target.id !== 'memoText') e.preventDefault(); });
+$('reader').addEventListener('contextmenu', e => { if (!['memoText', 'word'].includes(e.target.id)) e.preventDefault(); });
 
 addEventListener('keydown', e => {
-  if (!pdf || e.target.id === 'slider' || e.target.id === 'memoText') return;
+  if (!pdf || ['slider', 'memoText', 'word'].includes(e.target.id)) return;
   if (['ArrowRight', 'PageDown'].includes(e.key)) turn(1);
   if (['ArrowLeft', 'PageUp'].includes(e.key)) turn(-1);
   if (e.key === 'Escape' && $('zoom').hidden) menuOpen() ? closeMenu() : openMenu();
@@ -1056,9 +1171,9 @@ $('zDone').onclick = () => { fingers.clear(); $('zoom').hidden = true; show(); }
 let resizeTimer;
 addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (!pdf) return void ($('shelf').hidden || !editor.hidden || showShelf());
-    if (panel !== 'memo') { // the keyboard also resizes the screen
-    book.step = 0; cache.clear(); show(); } }, 150);
+  resizeTimer = setTimeout(() => { if (!pdf) return void ($('shelf').hidden || !editor.hidden || naming() || showShelf());
+    if (panel !== 'memo' && panel !== 'find') { // the keyboard also resizes the screen
+    book.step = 0; cache.clear(); show(0, hit); } }, 150);
 });
 
 // Reading is what this app is for: it opens on the page read last. The shelf is one tap away.
