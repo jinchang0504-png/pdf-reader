@@ -898,7 +898,7 @@ function showPens() {
 // Pens and widths, each shown by a line drawn with it.
 function sample(kind, w, c) {
   const p = [], force = [];
-  for (let i = 0; i <= 24; i++) { p.push(8 + i * 2.35, 16 - 7 * Math.sin(i / 24 * 2 * Math.PI)); force.push(0.15 + 0.6 * Math.sin(i / 24 * Math.PI)); }
+  for (let i = 0; i <= 24; i++) { kind === 'marker' ? p.push(17 + i * 1.6, 16) : p.push(8 + i * 2.35, 16 - 7 * Math.sin(i / 24 * 2 * Math.PI)); force.push(0.15 + 0.6 * Math.sin(i / 24 * Math.PI)); }
   const svg = svgEl('svg', { viewBox: '0 0 72 32', 'aria-hidden': true, class: kind === 'marker' ? 'marker' : '' });
   svg.append(strokeEl(makeStroke(kind, c, nibWidth(kind, w) * 0.08, p, force)));
   return svg;
