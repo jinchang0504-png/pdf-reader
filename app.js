@@ -293,6 +293,7 @@ async function openBook(id) {
   $('hint').hidden = prefs.taught;
   if (!history.state?.reading) history.pushState({ reading: true }, ''); // Android's back gesture returns to the shelf
   applyPrefs();
+  stayAwake();
   await show();
   if (!b.sharp) coverOf(pdf).then(c => { b.cover = c; b.sharp = true; return saveBook(b); }).catch(() => {}); // books added before the 3D shelf
 }
@@ -302,6 +303,7 @@ function closeBook() {
   seq++;
   task.destroy();
   task = pdf = null;
+  letSleep();
   moving = null;
   views = [];
   stage.replaceChildren();
@@ -313,6 +315,17 @@ function closeBook() {
   if (document.fullscreenElement) document.exitFullscreen();
   showShelf();
 }
+// The screen stays on while a book is open, until ten minutes pass without a touch.
+let awake = null, sleepTimer;
+function stayAwake() {
+  clearTimeout(sleepTimer);
+  if (!pdf || document.hidden) return;
+  sleepTimer = setTimeout(letSleep, 600000);
+  awake ??= navigator.wakeLock?.request('screen').then(lock => { lock.onrelease = () => { awake = null; }; return lock; }, () => { awake = null; });
+}
+function letSleep() { clearTimeout(sleepTimer); awake?.then(lock => lock?.release()); }
+addEventListener('pointerdown', stayAwake, true);
+document.addEventListener('visibilitychange', stayAwake); // the browser drops the lock whenever the app is hidden
 addEventListener('popstate', closeBook);
 $('back').onclick = () => history.back();
 
@@ -555,6 +568,8 @@ async function show(dir = 0, seek = null) {
     }
     drawBody();
     $('slider').value = book.page;
+    $('away').hidden = !book.away;
+    if (book.away) $('away').textContent = `← ${book.away.page}쪽으로 돌아가기`;
     $('pageNo').textContent = `${pages.join('-')} / ${book.pages}`;
     $('left').textContent = pages.at(-1) < book.pages ? `${book.pages - pages.at(-1)}쪽 남음` : '마지막 쪽';
     saveBook(book).catch(e => { console.error(e); toast('읽던 위치를 저장하지 못했어요'); });
@@ -579,6 +594,7 @@ async function doTurn(dir) {
   } else if (book.step > 0) book.step--;
   else if (pages[0] > 1) { book.page = pages[0] - 1; book.step = 1e9; } // show() stops at the last screen
   else return;
+  if (book.away && (++book.away.turns >= 10 || book.away.page === book.page)) delete book.away;
   await show(dir);
 }
 
@@ -849,8 +865,23 @@ async function placeMark(x, y) {
   persist(); drawNotes();
   toast('책갈피를 꽂았어요');
 }
+// Leaving the page being read: book.away remembers it until the reader returns or reads on for ten turns.
+function leave(page) {
+  if (!book.away) { if (page !== book.page) book.away = { page: book.page, step: book.step, turns: 0 }; }
+  else if (page === book.away.page) delete book.away;
+}
+$('away').onclick = () => {
+  const { page, step } = book.away;
+  delete book.away;
+  closeMenu();
+  $('placing').hidden = true;
+  book.page = page;
+  book.step = step;
+  show();
+};
 function jump(page, spot) {
   closeMenu();
+  leave(page);
   book.page = page;
   book.step = 0;
   return show(0, spot);
@@ -979,7 +1010,7 @@ $('spread').onclick = () => {
   show();
 };
 $('slider').oninput = () => { $('pageNo').textContent = `${$('slider').value} / ${book.pages}`; };
-$('slider').onchange = () => { book.page = +$('slider').value; book.step = 0; show(); };
+$('slider').onchange = () => { leave(+$('slider').value); book.page = +$('slider').value; book.step = 0; show(); };
 $('full').onclick = () => document.fullscreenElement ? document.exitFullscreen()
   : document.documentElement.requestFullscreen().catch(() => toast('이 브라우저는 전체 화면을 지원하지 않아요'));
 
@@ -1032,7 +1063,7 @@ addEventListener('resize', () => {
 
 // Reading is what this app is for: it opens on the page read last. The shelf is one tap away.
 (async () => {
-  const last = (await db('readonly', books => books.getAll())).filter(b => b.page > 1 || b.step || b.notes?.length || b.mark).sort((a, b) => b.opened - a.opened)[0];
+  const last = (await db('readonly', books => books.getAll())).filter(b => b.page > 1 || b.step || b.away || b.notes?.length || b.mark).sort((a, b) => b.opened - a.opened)[0];
   if (last) await openBook(last.id);
   if (!pdf) await showShelf();
 })().catch(e => { console.error(e); toast('책장을 열 수 없어요. 시크릿 모드라면 일반 창에서 열어 주세요.'); });

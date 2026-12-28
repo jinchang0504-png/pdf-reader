@@ -121,7 +121,7 @@ button:disabled { opacity:.45; }
 #lock { left:50%; width:88px; margin-left:-44px; padding:0; }
 #lock svg { display:block; margin:auto; } #lock.locked { opacity:.5; }
 #lock .shut, #lock.locked .ajar { display:none; } #lock.locked .shut { display:inline; }
-#pageMemo { left:0; } #penBadge { right:0; touch-action:none; }
+#pageMemo, #away { left:0; } #away { font-weight:700; } #away:not([hidden]) + #pageMemo { display:none; } #penBadge { right:0; touch-action:none; }
 .bar { position:absolute; left:0; right:0; color:var(--ink); background:var(--paper); transition:transform .24s ease-out,visibility 0s; }
 #tools, #placing { border-bottom:1px solid var(--line); } #track { border-top:1px solid var(--line); }
 /* One five-column grid for the whole menu, so every button sits under a tab. */
@@ -177,6 +177,7 @@ summary::after { content:"▾"; margin-left:6px; } [open] > summary::after { con
   <div id="fold"></div>
   <div id="preview"></div>
   <div id="strip">
+    <button id="away" hidden></button>
     <button id="pageMemo" hidden>이 쪽 메모</button>
     <button id="lock"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="currentColor"/><path class="shut" d="M8 11V8a4 4 0 0 1 8 0v3"/><path class="ajar" d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg></button>
     <button id="penBadge" hidden>펜 전용 · 길게 눌러 끄기</button>
