@@ -6,8 +6,10 @@ const url = p => new URL(p, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = url('vendor/pdf.worker.min.mjs');
 
 const prefs = { bg: 'white', font: 22, color: 'yellow', selected: '', paper: false, lock: true, palm: 'normal', penOnly: false, log: false, taught: false,
-  kinds: ['소설', '경제', '인문', '자기계발'].map((name, i) => ({ id: 'k' + i, name })),
+  kinds: [],
   ...JSON.parse(localStorage.getItem('pdf-reader-prefs') || '{}') };
+// An earlier version came with four kinds the user did not want. Renamed ones are the user's own and stay.
+prefs.kinds = prefs.kinds.filter(k => !['k0소설', 'k1경제', 'k2인문', 'k3자기계발'].includes(k.id + k.name));
 const savePrefs = () => localStorage.setItem('pdf-reader-prefs', JSON.stringify(prefs));
 
 let toastTimer;
@@ -109,7 +111,7 @@ async function showShelf() {
     .sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || (a.id < b.id ? -1 : 1));
   const known = new Set(prefs.kinds.map(k => k.id)), loose = onShelf.filter(b => !known.has(b.kind));
   const kinds = prefs.kinds.map(k => ({ ...k, books: onShelf.filter(b => b.kind === k.id) }));
-  if (loose.length) kinds.unshift({ id: '', name: '분류 전', books: loose });
+  if (loose.length) kinds.unshift({ id: '', name: prefs.kinds.length ? '분류 전' : '', books: loose });
   if (!chosen()) prefs.selected = [...onShelf].sort((a, b) => b.opened - a.opened)[0]?.id || '';
   $('empty').hidden = onShelf.length > 0;
   showChoice();

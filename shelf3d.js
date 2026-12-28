@@ -548,14 +548,14 @@ export function createShelf(host, { pick, open, move, label }) {
         el.append(b);
       }
       let plate;
-      if (slots.kind !== undefined) { // brass nameplate on the edge of the shelf
+      if (slots.kind !== undefined) el.dataset.kind = slots.kind;
+      if (slots.name) { // brass nameplate on the edge of the shelf
         plate = document.createElement(slots.kind ? 'button' : 'span');
         plate.className = 'plate';
         plate.textContent = slots.name;
         const tall = Math.min(20, PLANK * PX - 2);
         Object.assign(plate.style, { height: tall + 'px', lineHeight: tall + 'px', bottom: (PLANK * PX - tall) / 2 + 'px' });
         plate.onclick = () => slots.kind && label(slots.kind);
-        el.dataset.kind = slots.kind;
         el.append(plate);
       }
       views.push({ slots, el, plate, ctx: canvas.getContext('2d'), scene: buildRow(slots, W, covers, n), fine: false, shown: false });
