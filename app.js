@@ -1,5 +1,5 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes, LIMITS } from './touch.js';
+import { createTouchFilter, FINGER_SIZE, zone, inkBox, bookCrop, pageCrop, paragraphs, spaces, flow, PAGE, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes, LIMITS } from './touch.js';
 
 const $ = id => document.getElementById(id);
 const url = p => new URL(p, import.meta.url).href;
@@ -292,7 +292,7 @@ const stage = $('stage');
 const PAD = 20; // white space beside the text when the page looks like paper in a book
 const size = () => ({ W: stage.clientWidth, H: stage.clientHeight });
 const wide = () => { const { W, H } = size(); return W > H && book.spread; };
-const spreadOn = () => wide() && !book.text; // text view flows one PDF page into columns instead
+const spreadOn = () => wide() && !book.text; // text view flows into two columns instead
 // In a spread the cover stands alone, then 2-3, 4-5, and so on.
 const shown = p => !spreadOn() || p === 1 ? [p] : [p - p % 2, p - p % 2 + 1].filter(n => n <= book.pages);
 
@@ -310,6 +310,8 @@ async function openBook(id) {
   cache = new Map();
   chars = new Map();
   texts = [];
+  reads = new Map();
+  runs = new Map();
   hand = new Map();
   undos = [];
   toc = hit = null;
@@ -430,15 +432,28 @@ function place(v, i, count) {
   Object.assign(sheet.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
 }
 
-// Text view: the page's words laid out again at the chosen size. Pages with hardly any text stay as pictures.
-async function textView(n) {
-  const page = await pdf.getPage(n);
-  const paras = paragraphs((await page.getTextContent()).items);
-  if (paras.reduce((sum, p) => sum + p.text.length, 0) < 20) return null;
-  const el = document.createElement('div');
+// Text view: the words laid out again at the chosen size, flowing on from page to page. Pages with hardly any
+// text stay as pictures. RUN pages at a time are laid out once, unseen, to learn where each screen begins;
+// a screen then holds only its own words. Only the last screen of a run can end early.
+const RUN = 24;
+let reads = new Map(), runs = new Map();
+function readPage(n) {
+  if (!reads.has(n)) {
+    const job = pdf.getPage(n).then(async page => {
+      const { items } = await page.getTextContent();
+      if (!items.some(it => it.hasEOL && /[가-힣]$/.test(it.str))) return paragraphs(items);
+      const ops = await page.getOperatorList();
+      const drawn = ops.argsArray.flatMap((a, k) => ops.fnArray[k] === pdfjs.OPS.showText ? a[0].map(g => g?.unicode || '') : []).join('');
+      return paragraphs(items, spaces(items, drawn));
+    });
+    job.catch(() => reads.delete(n));
+    reads.set(n, job);
+  }
+  return reads.get(n);
+}
+function textBox(paras) {
+  const el = document.createElement('div'), { W, H } = size(), pad = Math.round(Math.min(W, H) * 0.05);
   el.className = 'text';
-  const { W, H } = size();
-  const pad = Math.round(Math.min(W, H) * 0.07);
   Object.assign(el.style, { left: pad + 'px', top: pad + 'px', width: W - 2 * pad + 'px', height: H - 2 * pad + 'px',
     columnGap: 2 * pad + 'px', columnCount: wide() ? 2 : 1, fontSize: prefs.font + 'px' });
   el.append(...paras.map(p => {
@@ -447,9 +462,60 @@ async function textView(n) {
     e.style.fontSize = p.scale + 'em';
     return e;
   }));
+  return { el, pad };
+}
+async function textRun(n) {
+  const first = n - (n - 1) % RUN, all = [];
+  for (let k = first; k < first + RUN && k <= book.pages; k++) all.push(readPage(k));
+  const paras = await Promise.all(all), words = k => paras[k - first]?.reduce((sum, p) => sum + p.text.length, 0) >= 20;
+  if (!words(n)) return null;
+  let from = n, to = n;
+  while (words(from - 1)) from--;
+  while (words(to + 1)) to++;
+  const { W, H } = size(), key = [from, W, H, wide(), prefs.font].join();
+  if (!runs.has(key)) {
+    const text = flow(paras.slice(from - first, to + 1 - first).map((paras, k) => ({ page: from + k, paras })));
+    await document.fonts.ready;
+    runs.set(key, { from, to, paras: text, breaks: findBreaks(text) });
+    if (runs.size > 6) runs.delete(runs.keys().next().value);
+  }
+  return runs.get(key);
+}
+// Where each screen begins: {k: paragraph, at: character in it, key: its number}.
+function findBreaks(paras) {
+  const { el } = textBox(paras), { W } = size(), range = document.createRange();
+  el.style.visibility = 'hidden';
+  stage.append(el);
+  const zero = stage.getBoundingClientRect().left;
+  const screen = (k, at) => {
+    range.setStart(el.children[k].firstChild, at);
+    range.setEnd(el.children[k].firstChild, at + 1);
+    return Math.floor((range.getBoundingClientRect().left - zero) / W);
+  };
+  const breaks = [{ k: 0, at: 0 }];
+  paras.forEach((p, k) => {
+    const chars = p.src.flatMap((c, at) => c < 0 ? [] : at); // spaces at a line end have no reliable place
+    const last = screen(k, chars.at(-1));
+    for (let s = breaks.length; s <= last; s++) {
+      let lo = 0, hi = chars.length - 1;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (screen(k, chars[m]) >= s) hi = m; else lo = m + 1; }
+      breaks.push({ k, at: chars[lo] });
+    }
+  });
+  el.remove();
+  for (const b of breaks) b.key = paras[b.k].src.slice(b.at).find(c => c >= 0);
+  return breaks;
+}
+const stepOf = (run, key) => Math.max(0, run.breaks.findLastIndex(b => b.key <= key));
+function textScreen(run, step) {
+  const a = run.breaks[step], b = run.breaks[step + 1] || { k: run.paras.length, at: 0 };
+  const paras = run.paras.slice(a.k, b.k + (b.at ? 1 : 0)).map((p, i) => {
+    const from = i ? 0 : a.at, to = a.k + i === b.k ? b.at : p.text.length;
+    return { ...p, text: p.text.slice(from, to), src: p.src.slice(from, to) };
+  });
   const over = document.createElement('div');
   over.className = 'over';
-  return { n, el, over, pad, paras };
+  return { n: Math.floor(a.key / PAGE), over, paras, from: run.from, to: run.to, ...textBox(paras) };
 }
 
 const stepAt = (v, { y }) => Math.max(0, Math.floor(((y - v.L.crop[1]) / (v.L.crop[3] - v.L.crop[1]) * v.L.h * zoomNow() - 20) / (v.L.H - OVERLAP)));
@@ -554,20 +620,32 @@ function settle() { // end a running page turn at once
 }
 
 // dir: 1 or -1 animates a page turn, 0 just redraws.
-// seek: {y, i} scrolls to that spot of the page.
+// seek: {page, y, i} scrolls to that spot. In text view book.at.key is the character being read (page * PAGE + number),
+// so the place stays when the letters change size.
 async function show(dir = 0, seek = null) {
   const my = ++seq;
   try {
-    const pages = shown(book.page);
+    let pages = shown(book.page);
     if (hit && !pages.includes(hit.page)) hit = null;
-    const text = book.text && await textView(book.page);
-    const next = text ? [text] : await Promise.all(pages.map(render));
+    const run = book.text && await textRun(book.page);
+    const next = run ? null : await Promise.all(pages.map(render));
     if (my !== seq || !pdf) return;
     settle();
+    let text = null;
+    if (run) {
+      stepCount = run.breaks.length;
+      const at = seek?.i >= 0 ? (seek.page ?? book.page) * PAGE + seek.i : book.at?.page === book.page ? book.at.key : book.page * PAGE;
+      if (!dir) book.step = stepOf(run, at);
+      book.step = Math.min(book.step, stepCount - 1);
+      text = textScreen(run, book.step);
+      book.page = text.n;
+      book.at = { page: text.n, key: dir ? run.breaks[book.step].key : at };
+      pages = [book.page];
+    }
     $('popup').hidden = true;
     const old = stage.lastElementChild;
     const samePage = !text && next[0].canvas === views[0]?.canvas && next.length === views.length;
-    views = next;
+    views = next || [text];
     if (samePage) {
       stepCount = spreadOn() ? 1 : steps(next[0].L);
       if (seek) book.step = stepAt(next[0], seek);
@@ -580,17 +658,7 @@ async function show(dir = 0, seek = null) {
       layer.className = 'layer';
       layer.append(...views.flatMap(v => v.sheet || [v.el, v.over]));
       if (dir > 0) stage.prepend(layer); else stage.append(layer);
-      if (text) {
-        const { W } = size();
-        stepCount = Math.max(1, Math.ceil((text.el.scrollWidth + 2 * text.pad - 2) / W));
-        if (seek?.i >= 0) {
-          const g = glyphsOn(text).find(g => g.i >= seek.i);
-          book.step = g ? Math.floor(g.l / W) : 0;
-          text.glyphs = null; // measured before scrolling
-        }
-        book.step = Math.min(book.step, stepCount - 1);
-        text.el.style.transform = `translateX(${-book.step * W}px)`;
-      } else {
+      if (!text) {
         stepCount = spreadOn() ? 1 : steps(next[0].L);
         if (seek) book.step = stepAt(next[0], seek);
         book.step = Math.min(book.step, stepCount - 1);
@@ -622,7 +690,12 @@ async function show(dir = 0, seek = null) {
     for (const v of views) loadChars(v.n).catch(console.error);
     // Draw the neighbours now, so a turn is instant.
     const last = pages.at(-1);
-    if (!book.text) for (const n of [last + 1, spreadOn() && last + 2, pages[0] - 1]) if (n && n <= book.pages) render(n).catch(() => {});
+    if (text) {
+      for (let n = text.from; n <= Math.min(book.pages, text.to + RUN); n++) readPage(n).catch(() => {});
+      // Lay out the neighbouring run before the reader gets there.
+      const next = book.step >= stepCount - 3 ? text.to + 1 : book.step < 3 ? text.from - 1 : 0;
+      if (next && next <= book.pages) setTimeout(() => { if (my === seq && pdf) textRun(next).catch(() => {}); }, 500);
+    } else for (const n of [last + 1, spreadOn() && last + 2, pages[0] - 1]) if (n && n <= book.pages) render(n).catch(() => {});
   } catch (e) {
     if (my === seq) { console.error(e); toast('이 페이지를 그릴 수 없어요'); }
   }
@@ -632,7 +705,7 @@ let queue = Promise.resolve(); // quick taps run in order
 const turn = dir => { queue = queue.then(() => doTurn(dir)).catch(console.error); };
 async function doTurn(dir) {
   if (!pdf) return;
-  const pages = shown(book.page);
+  const pages = views[0]?.from ? [views[0].from, views[0].to] : shown(book.page);
   if (dir > 0) {
     if (book.step < stepCount - 1) book.step++;
     else if (pages.at(-1) < book.pages) { book.page = pages.at(-1) + 1; book.step = 0; }
@@ -704,8 +777,9 @@ function boxEl(cls, { l, t, r, b }, unit) {
 }
 function drawNotes() {
   for (const v of views) {
-    const notes = book.notes.filter(n => n.page === v.n && n.rects);
-    const mark = book.mark?.page === v.n ? book.mark : null;
+    const here = p => v.sheet ? p === v.n : p >= v.from && p <= v.to;
+    const notes = book.notes.filter(n => here(n.page) && n.rects);
+    const mark = here(book.mark?.page) ? book.mark : null;
     const els = [];
     const add = (n, rects, unit) => rects.forEach((q, k) => {
       const e = boxEl('hl ' + n.color + (n.memo && k === rects.length - 1 ? ' has-memo' : ''), q, unit);
@@ -718,11 +792,13 @@ function drawNotes() {
       for (const n of notes) add(n, n.rects.map(q => ({ l: X(q.l), t: Y(q.t), r: X(q.r), b: Y(q.b) })), '%');
       if (hit?.page === v.n) for (const q of hit.rects) els.push(boxEl('hit', { l: X(q.l), t: Y(q.t), r: X(q.r), b: Y(q.b) }, '%'));
       if (mark) els.push(boxEl('ribbon', { l: 0, r: 100, t: Y(mark.y), b: Y(mark.y) }, '%'));
-    } else if (notes.length || mark || hit?.page === v.n) {
+    } else if (notes.length || mark || here(hit?.page)) {
       const all = glyphsOn(v);
-      if (hit?.page === v.n) for (const q of lineBoxes(all.filter(g => g.i >= hit.i && g.i < hit.end))) els.push(boxEl('hit', q, 'px'));
-      for (const n of notes) add(n, lineBoxes(all.filter(g => g.i >= n.start && g.i < n.end)), 'px');
-      const g = mark && all.find(g => g.i >= mark.i);
+      const some = (page, a, b) => all.filter(g => g.i >= page * PAGE + a && g.i < page * PAGE + b);
+      if (here(hit?.page)) for (const q of lineBoxes(some(hit.page, hit.i, hit.end))) els.push(boxEl('hit', q, 'px'));
+      for (const n of notes) add(n, lineBoxes(some(n.page, n.start, n.end)), 'px');
+      const at = mark && mark.page * PAGE + mark.i;
+      const g = mark && at >= all[0]?.i && all.find(g => g.i >= at);
       if (g) {
         const col = v.el.getBoundingClientRect(), width = wide() ? (size().W - 4 * v.pad) / 2 : size().W - 2 * v.pad;
         const l = Math.floor((g.l - v.pad) / (width + 2 * v.pad) + 0.01) * (width + 2 * v.pad) + v.pad;
@@ -769,10 +845,19 @@ function onDrag(e, type, X, Y) {
   }
   if (type !== 'move') drag = null;
 }
-async function addHighlight(v, { start = -1, end = -1, boxes: drawn }) {
-  const note = { id: Date.now() + '', page: v.n, start, end, quote: '', color: prefs.color, memo: '', kind: '' };
+async function addHighlight(v, sel) {
+  if (v.sheet || !(sel.start >= 0)) return addNote(v, v.n, sel);
+  const pages = new Map(); // in text view a stroke may run on into the next page: one note for each
+  for (const g of glyphsOn(v)) if (g.i >= sel.start && g.i < sel.end) {
+    const n = Math.floor(g.i / PAGE), i = g.i % PAGE, p = pages.get(n) || { start: i };
+    pages.set(n, { ...p, end: i + 1 });
+  }
+  for (const [n, part] of pages) await addNote(v, n, part);
+}
+async function addNote(v, page, { start = -1, end = -1, boxes: drawn }) {
+  const note = { id: Date.now() + '-' + page, page, start, end, quote: '', color: prefs.color, memo: '', kind: '' };
   if (start >= 0) {
-    const { raw, list } = await loadChars(v.n);
+    const { raw, list } = await loadChars(page);
     note.rects = lineBoxes(list.slice(start, end));
     note.quote = raw.slice(list[start].pos, list[end - 1].pos + 1).replace(/\s+/g, ' ');
   } else note.rects = drawn.map(q => { const [l, t] = toPage(v, q.l, q.t), [r, b] = toPage(v, q.r, q.b); return { l, t, r, b }; });
@@ -1083,28 +1168,30 @@ $('dropMark').onclick = () => { closeMenu(); delete book.mark; persist(); drawNo
 async function placeMark(x, y) {
   $('placing').hidden = true;
   const v = viewAt(x);
-  const { list } = await loadChars(v.n);
+  if (v.sheet) await loadChars(v.n);
   if (!views.includes(v)) return;
   const hit = nearest(glyphsOn(v), x, y);
   if (hit && (hit.cost < 320 || !v.sheet)) {
     const line = v.sheet ? glyphsOn(v).find(g => Math.abs(g.b - hit.box.b) < (hit.box.b - hit.box.t) / 2) : hit.box;
-    book.mark = { page: v.n, i: line.i, y: list[line.i].b };
+    const page = v.sheet ? v.n : Math.floor(line.i / PAGE), i = v.sheet ? line.i : line.i % PAGE;
+    book.mark = { page, i, y: (await loadChars(page)).list[i].b };
   } else book.mark = { page: v.n, i: 0, y: toPage(v, x, y)[1] };
   persist(); drawNotes();
   toast('책갈피를 꽂았어요');
 }
 // Leaving the page being read: book.away remembers it until the reader returns or reads on for ten turns.
 function leave(page) {
-  if (!book.away) { if (page !== book.page) book.away = { page: book.page, step: book.step, turns: 0 }; }
+  if (!book.away) { if (page !== book.page) book.away = { page: book.page, step: book.step, at: book.at, turns: 0 }; }
   else if (page === book.away.page) delete book.away;
 }
 $('away').onclick = () => {
-  const { page, step } = book.away;
+  const { page, step, at } = book.away;
   delete book.away;
   closeMenu();
   $('placing').hidden = true;
   book.page = page;
   book.step = step;
+  book.at = at;
   show();
 };
 function jump(page, spot) {
@@ -1112,7 +1199,8 @@ function jump(page, spot) {
   leave(page);
   book.page = page;
   book.step = 0;
-  return show(0, spot);
+  delete book.at;
+  return show(0, spot && { ...spot, page });
 }
 $('goMark').onclick = () => jump(book.mark.page, book.mark);
 
@@ -1303,7 +1391,7 @@ $('paperBtn').onclick = () => setPaper(true);
 $('logBtn').onclick = () => { prefs.log = !prefs.log; applyPrefs(); };
 async function setText(on) {
   if (on) setWriting(false);
-  if (on && !await textView(book.page)) return toast('이 쪽에는 읽어올 글자가 없어요. 배율 조절을 써 주세요');
+  if (on && !await textRun(book.page)) return toast('이 쪽에는 읽어올 글자가 없어요. 배율 조절을 써 주세요');
   book.text = on;
   book.step = 0;
   applyPrefs();

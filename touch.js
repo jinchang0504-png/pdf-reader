@@ -107,7 +107,8 @@ function pad([l, t, r, b], m = 0.015) {
 // Turns PDF.js text items into paragraphs [{text, scale, src}] so the text can be laid out again at any size.
 // src[k] is the number of character k, or -1 for a space.
 // ponytail: position heuristics; tables and two-column pages may read oddly, and the original view is one tap away.
-export function paragraphs(items) {
+// spaced: numbers of the characters followed by a space, when known (see spaces).
+export function paragraphs(items, spaced = null) {
   const lines = [];
   let cur = null, count = 0;
   const str = chars => chars.map(c => c[0]).join('');
@@ -125,6 +126,7 @@ export function paragraphs(items) {
       cur.right = x + it.width;
     } else if (cur && it.str) cur.chars.push(space);
   }
+  if (spaced) for (const l of lines) if (spaced.has(l.chars.at(-1)[1])) l.chars.push(space);
   // A lone number at the very top or bottom is the page number.
   const ys = lines.map(l => l.y), top = Math.max(...ys), bottom = Math.min(...ys);
   const body = lines.filter(l => !((l.y === top || l.y === bottom) && /^\W*\d{1,4}\W*$/.test(str(l.chars))));
@@ -134,25 +136,63 @@ export function paragraphs(items) {
   const size = mid(body.map(l => l.size));
   const left = mid(body.map(l => l.x)), right = Math.max(...body.map(l => l.right));
   const gap = mid(body.slice(1).map((l, i) => body[i].y - l.y).filter(g => g > 0)) || size * 1.5;
-  const keepsSpaces = body.some(l => l.chars.at(-1)[1] < 0); // then a line without one was broken mid-word
+  const keepsSpaces = !!spaced || body.some(l => l.chars.at(-1)[1] < 0); // then a line without one was broken mid-word
 
   const out = [];
   body.forEach((l, i) => {
     const prev = body[i - 1], p = out.at(-1);
     const fresh = !prev || prev.y - l.y > gap * 1.35 || l.y > prev.y || Math.abs(l.size - prev.size) > size * 0.15
       || l.x - left > size * 0.8 && l.x - prev.x > size * 0.5 || prev.right < left + (right - left) * 0.8;
-    if (fresh) return out.push({ chars: [...l.chars], scale: Math.min(1.6, Math.max(0.8, l.size / size)) });
+    if (fresh) return out.push({ chars: [...l.chars], scale: Math.min(1.6, Math.max(0.8, l.size / size)), indent: l.x - left > size * 0.8, last: l });
+    p.last = l;
     const before = str(p.chars), text = str(l.chars);
     if (/[a-z]-\s*$/.test(before) && /^[a-z]/.test(text)) p.chars.length = before.lastIndexOf('-');
     else if (/[\u3040-\u30ff\u4e00-\u9fff、。]$/.test(before) && /^[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) ;
     else if (!(keepsSpaces && /[가-힣]$/.test(before) && /^[가-힣]/.test(text))) p.chars.push(space);
     p.chars.push(...l.chars);
   });
-  return out.map(({ chars, scale }) => {
+  return out.map(({ chars, scale, indent, last }) => {
     const tidy = chars.filter((c, i) => c[1] >= 0 || i && chars[i - 1][1] >= 0); // single spaces, none in front
     if (tidy.at(-1)?.[1] < 0) tidy.pop();
-    return { text: str(tidy), src: tidy.map(c => c[1]), scale };
+    return { text: str(tidy), src: tidy.map(c => c[1]), scale, indent,
+      full: last.right >= left + (right - left) * 0.8, solid: keepsSpaces && last.chars.at(-1)[1] >= 0 }; // how the last line ends
   }).filter(p => p.text);
+}
+
+// PDF.js drops the spaces at line ends, so a broken Korean word looks like two words. drawn is every character
+// the page draws, spaces included. Returns the numbers of the characters followed by a space, or null if it does not match.
+export function spaces(items, drawn) {
+  const words = items.map(it => it.str || '').join('').replace(/\s+/g, ''), out = new Set();
+  let n = 0;
+  for (const c of drawn) if (/\s/.test(c)) out.add(n - 1); else if (c !== words[n++]) return null;
+  return n === words.length ? out : null;
+}
+
+// Joins the paragraphs of several pages into one text without gaps. In the result a character's number is
+// page * PAGE + its number on that page. Titles and page numbers repeated at the edge of pages are left out.
+export const PAGE = 1e5;
+export function flow(pages) { // [{page, paras}]
+  const bare = p => p.text.replace(/[\d\s\0]+/g, ''), seen = new Map();
+  const edges = paras => paras.length > 1 ? [paras[0], paras.at(-1)] : [];
+  for (const { paras } of pages) for (const p of edges(paras)) seen.set(bare(p), (seen.get(bare(p)) || 0) + 1);
+  const often = Math.min(3, pages.length);
+  const out = [];
+  for (const { page, paras } of pages) {
+    const cut = pages.length < 2 ? [] : edges(paras).filter(p => p.text.length < 80 && seen.get(bare(p)) >= often);
+    paras.filter(p => !cut.includes(p)).forEach((p, k) => {
+      const src = p.src.map(i => i < 0 ? -1 : page * PAGE + i), a = out.at(-1);
+      const goesOn = !k && a && a.full && !p.indent && a.scale === p.scale && !/[.!?:。」』”"’')\]]$/.test(a.text);
+      if (!goesOn) return out.push({ ...p, src });
+      if (/[a-z]-$/.test(a.text) && /^[a-z]/.test(p.text)) { a.text = a.text.slice(0, -1); a.src.pop(); }
+      else if (!(/[\u3040-\u30ff\u4e00-\u9fff、]$/.test(a.text) && /^[\u3040-\u30ff\u4e00-\u9fff]/.test(p.text))
+        && !(a.solid && /[가-힣]$/.test(a.text) && /^[가-힣]/.test(p.text))) { a.text += ' '; a.src.push(-1); }
+      a.text += p.text;
+      a.src.push(...src);
+      a.full = p.full;
+      a.solid = p.solid;
+    });
+  }
+  return out;
 }
 
 // Box of each numbered character in PDF units, plus the raw text for quotes. measure(str) gives a relative width.

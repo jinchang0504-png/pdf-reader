@@ -1,6 +1,6 @@
 // Run: node touch.test.mjs
 import assert from 'node:assert/strict';
-import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes } from './touch.js';
+import { createTouchFilter, zone, inkBox, bookCrop, pageCrop, paragraphs, spaces, flow, PAGE, glyphs, rawText, findIn, strokePath, nibRadii, nibPath, rubs, nearest, lineBoxes } from './touch.js';
 
 const ev = (type, t, o = {}) => ({ type, t, id: 1, kind: 'touch', x: 700, y: 300, size: 25, ...o });
 const tap = (f, t, o = {}, ms = 80) => { f.handle(ev('down', t, o)); return f.handle(ev('up', t + ms, o)); };
@@ -74,6 +74,16 @@ assert.equal(nibPath([5, 5], [2]), 'M3 5a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z');
 assert.ok(nibPath([0, 0, 10, 0], [1, 1]).endsWith('M0 1L10 1L10 -1L0 -1z'));
 assert.equal(nibPath([0, 0, 10, 0, 0, 1], [1, 1, 1]).split('M').length, 5, 'both ends, the sharp turn, the outline');
 assert.equal(rubs([3, 3], 4, 4, 5), true);
+const cutUp = [ln('도덕은 자', 200), ln('신을 속인다', 185), ln('고 해도', 170)];
+assert.deepEqual(paragraphs(cutUp, spaces(cutUp, '도덕은 자신을 속인다 고 해도')).map(p => p.text), ['도덕은 자신을 속인다 고 해도']);
+assert.equal(spaces(cutUp, '다른 글'), null);
+// three pages with a running title and page numbers become one text; the sentence goes on across the page
+const pg = (n, ...body) => ({ page: n, paras: paragraphs([ln('책 제목', 400, 50, 60), ...body, ln(`${n} / 90`, 20, 200, 30)]) });
+const run = flow([pg(4, ln('첫 문장이', 200)), pg(5, ln('이어진다.', 200, 50, 100), ln('새 문단이다.', 170)), pg(6, ln('다음 쪽.', 200))]);
+assert.deepEqual(run.map(p => p.text), ['첫 문장이 이어진다.', '새 문단이다.', '다음 쪽.']);
+assert.equal(run[0].src[0], 4 * PAGE + 3, 'numbers count the title that was left out');
+assert.ok(run.every(p => p.src.length === p.text.length));
+assert.equal(flow([pg(4, ln('하나', 200))]).length, 3, 'a single page keeps everything');
 const bx = [{ l: 0, t: 0, r: 10, b: 10 }, { l: 12, t: 0, r: 20, b: 10 }, { l: 0, t: 20, r: 10, b: 30 }];
 assert.equal(nearest(bx, 18, 13).box, bx[1]);
 assert.equal(nearest([], 1, 1), null);
