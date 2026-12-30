@@ -147,6 +147,7 @@ button:disabled { opacity:.45; }
 .hand path, #nib path { fill:none; stroke:var(--pen); stroke-linecap:round; stroke-linejoin:round; }
 .hand path.nib, #nib path.nib { fill:var(--pen); stroke:none; }
 svg.marker { mix-blend-mode:multiply; } [data-theme=night] svg.marker { mix-blend-mode:screen; opacity:.4; }
+#nearBtn { position:absolute; top:46px; left:50%; transform:translateX(-50%); min-height:40px; padding:0 14px; font-size:14px; font-variant-numeric:tabular-nums; background:var(--paper); color:var(--ink); border-color:var(--line); border-radius:20px; box-shadow:0 2px 8px rgba(0,0,0,.18); }
 #nib { position:absolute; z-index:1; top:40px; left:0; right:0; padding:8px 20px; background:var(--paper); color:var(--ink); border-bottom:1px solid var(--line); box-shadow:0 14px 20px -12px rgba(0,0,0,.35); }
 #nib button { min-height:64px; padding:4px 0; font-size:14px; line-height:1.3; background:var(--paper); color:var(--ink); overflow:hidden; }
 #nib button[aria-pressed=true] { border:2px solid var(--pick); font-weight:700; }
@@ -213,6 +214,7 @@ summary::after { content:"▾"; margin-left:6px; } [open] > summary::after { con
     <button id="write" aria-label="손글씨 쓰기"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-5L16 4l4 4L9 19z"/></svg></button>
     <div id="pens" hidden><button id="nibBtn" aria-expanded="false"></button><button data-ink="black" aria-label="검정"><i class="black"></i></button><button data-ink="red" aria-label="빨강"><i class="red"></i></button><button data-ink="blue" aria-label="파랑"><i class="blue"></i></button><button data-ink="green" aria-label="초록"><i class="green"></i></button><button data-ink="yellow" aria-label="노랑"><i class="yellow"></i></button><button data-ink="purple" aria-label="보라"><i class="purple"></i></button><button id="rub">지우개</button><button id="undo">되돌리기</button><button id="writeDone">완료</button></div>
   </div>
+  <button id="nearBtn" hidden></button>
   <div id="nib" hidden><div class="set"><span>펜</span><div id="nibs"></div></div><div class="set"><span>굵기</span><div id="widths"></div></div></div>
   <div id="popup" hidden>
     <button class="dot yellow" data-c="yellow" aria-label="노랑"></button><button class="dot green" data-c="green" aria-label="초록"></button><button class="dot pink" data-c="pink" aria-label="분홍"></button>

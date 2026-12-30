@@ -428,8 +428,9 @@ function place(v, i, count) {
   if (spreadOn() && prefs.paper) { i = v.n % 2; count = 2; } // odd pages lie on the right, also when alone
   const left = count === 2 ? i * L.boxW + (L.boxW - w) / 2 : (W - w) / 2 + (spreadOn() || book.text ? 0 : book.x * W);
   const top = h <= L.H + 2 ? (L.H - h) / 2 : -Math.min(book.step * (L.H - OVERLAP), h - L.H);
-  v.box = { left, top, w, h };
-  Object.assign(sheet.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
+  const { z: k, x, y } = near || { z: 1, x: 0, y: 0 };
+  v.box = { left: x + left * k, top: y + top * k, w: w * k, h: h * k };
+  Object.assign(sheet.style, { width: w * k + 'px', height: h * k + 'px', left: v.box.left + 'px', top: v.box.top + 'px' });
 }
 
 // Text view: the words laid out again at the chosen size, flowing on from page to page. Pages with hardly any
@@ -624,6 +625,7 @@ function settle() { // end a running page turn at once
 // so the place stays when the letters change size.
 async function show(dir = 0, seek = null) {
   const my = ++seq;
+  if (near) setNear(null);
   try {
     let pages = shown(book.page);
     if (hit && !pages.includes(hit.page)) hit = null;
@@ -970,6 +972,77 @@ function onWrite(e, type, X, Y) {
   }
   $('preview').replaceChildren();
 }
+// Zoom while writing: two fingertips spread, close or drag. One finger never moves the page, and nothing moves while
+// the pen is near, because a resting hand must not. near: a point p of the page as it fits lies at x + p * z.
+let near = null, pinch = null, penAt = -Infinity, sharpJob = 0;
+const tips = new Map();
+function setNear(to, smooth = false) {
+  const { W, H } = size();
+  near = to && to.z > 1.03 ? { z: to.z, x: clamp(to.x, W * (1 - to.z), 0), y: clamp(to.y, H * (1 - to.z), 0) } : null;
+  blunt();
+  for (const v of views) if (v.sheet) v.sheet.style.transition = smooth ? 'all .2s ease-out' : '';
+  views.forEach((v, i) => { if (v.sheet) place(v, i, views.length); });
+  $('nearBtn').hidden = !near;
+  if (near) $('nearBtn').textContent = `${Math.round(near.z * 100)}% · 원래대로`;
+}
+$('nearBtn').onclick = () => setNear(null, true);
+function blunt() { // back to the ordinary picture of the page, which is blurred when enlarged
+  sharpJob++;
+  for (const v of views) if (v.sharp) { v.sharp.remove(); v.sharp = null; v.canvas.style.visibility = ''; }
+}
+async function sharpen() { // draws just the part on the screen again, at full resolution
+  if (!near) return;
+  const my = ++sharpJob, { W, H } = size(), dpr = Math.min(2, devicePixelRatio || 1);
+  await Promise.all(views.filter(v => v.sheet).map(async v => {
+    const { left, top, w, h } = v.box, l = Math.max(0, left), t = Math.max(0, top), r = Math.min(W, left + w), b = Math.min(H, top + h);
+    if (r - l < 1 || b - t < 1) return;
+    const [cl, ct, cr, cb] = v.L.crop, one = v.L.page.getViewport({ scale: 1 }), scale = w / (cr - cl) / one.width * dpr;
+    const viewport = v.L.page.getViewport({ scale, offsetX: (left - l) * dpr - cl * one.width * scale, offsetY: (top - t) * dpr - ct * one.height * scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round((r - l) * dpr);
+    canvas.height = Math.round((b - t) * dpr);
+    Object.assign(canvas.style, { left: l - left + 'px', top: t - top + 'px', width: r - l + 'px', height: b - t + 'px' });
+    await v.L.page.render({ canvas, viewport }).promise;
+    if (my !== sharpJob) return;
+    v.over.before(v.sharp = canvas);
+    v.canvas.style.visibility = 'hidden'; // sepia would multiply the two
+  }));
+}
+// Returns true while the touch belongs to the zoom and must not turn pages.
+function onPinch(e, type, X, Y) {
+  if (e.pointerType === 'pen') penAt = e.timeStamp;
+  if (e.pointerType !== 'touch') return false;
+  const end = () => { if (pinch?.on) sharpen().catch(console.error); pinch = null; };
+  if (type === 'down') {
+    tips.set(e.pointerId, { x: X, y: Y, x0: X, y0: Y, palm: e.timeStamp - penAt < LIMITS.penGuard });
+    if (tips.size === 1) onPinch.used = false;
+    end();
+    if (tips.size === 2 && !pen) pinch = { on: false };
+  }
+  const tip = tips.get(e.pointerId);
+  if (!tip) return false;
+  if (type === 'move') { tip.x = X; tip.y = Y; }
+  if (Math.max(e.width, e.height) > filter.opts.maxSize) tip.palm = true;
+  if (pinch && type === 'move') {
+    const [a, b] = [...tips.values()], mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (!pinch.on) {
+      if (a.palm || b.palm || e.timeStamp - penAt < LIMITS.penGuard || Math.hypot(a.x0 - b.x0, a.y0 - b.y0) < 60) pinch = null;
+      else if ([a, b].some(q => Math.hypot(q.x - q.x0, q.y - q.y0) > 2 * LIMITS.move)) {
+        const { z, x, y } = near || { z: 1, x: 0, y: 0 };
+        // Measured from where the fingers landed: they report one at a time, so half-way distances are wrong.
+        // px, py: the spot held between them.
+        pinch = { on: true, d: Math.hypot(a.x0 - b.x0, a.y0 - b.y0), z, px: ((a.x0 + b.x0) / 2 - x) / z, py: ((a.y0 + b.y0) / 2 - y) / z };
+        $('toast').hidden = true;
+        onPinch.used = true;
+      }
+    } else {
+      const z = clamp(pinch.z * d / pinch.d, 1, 6);
+      setNear({ z, x: mx - pinch.px * z, y: my - pinch.py * z });
+    }
+  }
+  if (type === 'up' || type === 'cancel') { tips.delete(e.pointerId); end(); }
+  return onPinch.used || !!near;
+}
 const undoable = () => undos.findLastIndex(u => views.some(v => v.n === u.page));
 function showPens() {
   const nib = prefs.nibs[prefs.pen];
@@ -1024,11 +1097,13 @@ function setWriting(on) {
   $('popup').hidden = true;
   $('pens').hidden = !on;
   $('strip').classList.toggle('writing', on);
-  if (!on) return;
+  tips.clear();
+  pinch = null;
+  if (!on) { if (near) setNear(null, true); return; }
   showPens();
   if (!$('hint').hidden) { $('hint').hidden = true; prefs.taught = true; savePrefs(); }
   if (book.text) { setText(false); toast('손글씨는 원본 쪽에 써요. 원본으로 바꿨어요'); }
-  else toast(prefs.penOnly ? 'S펜으로 써 보세요. 쪽을 넘기려면 완료를 누르세요' : 'S펜으로 써 보세요. 쪽은 손가락으로 넘겨요');
+  else toast(prefs.penOnly ? 'S펜으로 써 보세요. 두 손가락으로 벌리면 커져요. 쪽을 넘기려면 완료를 누르세요' : 'S펜으로 써 보세요. 쪽은 손가락으로 넘기고, 두 손가락으로 벌리면 커져요');
 }
 $('write').onclick = () => setWriting(true);
 $('writeDone').onclick = () => setWriting(false);
@@ -1326,9 +1401,10 @@ function onPointer(e) {
   if (type === 'down') openNibs(false);
   const write = e.pointerType !== 'touch' && (pen || handOn && !menuOpen() && $('placing').hidden);
   if (write) onWrite(e, type, X, Y); else onDrag(e, type, X, Y);
+  const zooming = handOn && !menuOpen() && $('placing').hidden && onPinch(e, type, X, Y);
   const r = filter.handle({ type, id: e.pointerId, kind: e.pointerType, x: X, y: Y,
     size: Math.max(e.width, e.height), t: e.timeStamp });
-  if (write) return; // the filter only had to know that the pen is in use
+  if (write || zooming) return; // the filter only had to know that the pen is in use
   if (!r) return;
   if (r.swipe && !prefs.lock && $('placing').hidden) r.swipe === 'down' ? openMenu(panel) : closeMenu();
   const { W, H } = size();
